@@ -194,6 +194,83 @@ pub fn resolve_transcript_path(input: &str) -> Result<PathBuf, String> {
     Err(format!("could not locate transcript for '{input}'"))
 }
 
+/// Discovers recent non-trivial local session transcripts across Antigravity, Claude Code,
+/// Codex, and Pi, sorted newest-first. Used by `xray --retune --all` to harvest balanced
+/// keep/drop examples across real sessions.
+pub fn discover_recent_transcripts(max_files: usize) -> Vec<PathBuf> {
+    let Some(home) = home_dir() else {
+        return Vec::new();
+    };
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+
+    // 1. Antigravity CLI / App / IDE
+    for app_dir in ["antigravity-cli", "antigravity", "antigravity-ide"] {
+        let brain = home.join(".gemini").join(app_dir).join("brain");
+        if let Ok(rd) = fs::read_dir(&brain) {
+            for ent in rd.flatten() {
+                let logs = ent.path().join(".system_generated/logs");
+                let cand = {
+                    let full = logs.join("transcript_full.jsonl");
+                    if full.is_file() {
+                        full
+                    } else {
+                        logs.join("transcript.jsonl")
+                    }
+                };
+                push_if_transcript(&cand, &mut found);
+            }
+        }
+    }
+
+    // 2. Claude Code (~/.claude/projects/*/*.jsonl)
+    collect_jsonl_recursive(&home.join(".claude/projects"), 3, &mut found);
+
+    // 3. Codex (~/.codex/sessions/**/*.jsonl)
+    collect_jsonl_recursive(&home.join(".codex/sessions"), 4, &mut found);
+
+    // 4. Pi (~/.pi/agent/sessions/**/*.jsonl)
+    collect_jsonl_recursive(&home.join(".pi/agent/sessions"), 3, &mut found);
+
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().take(max_files).map(|(_, p)| p).collect()
+}
+
+fn push_if_transcript(path: &Path, out: &mut Vec<(std::time::SystemTime, PathBuf)>) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if !meta.is_file() || meta.len() < 4_096 || meta.len() > 15 * 1024 * 1024 {
+        return;
+    }
+    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+    out.push((mtime, path.to_path_buf()));
+}
+
+fn collect_jsonl_recursive(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(std::time::SystemTime, PathBuf)>,
+) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            collect_jsonl_recursive(&p, depth - 1, out);
+        } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("agent-") {
+                continue;
+            }
+            push_if_transcript(&p, out);
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct ParseCache {
     path: String,

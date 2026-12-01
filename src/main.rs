@@ -23,7 +23,8 @@ use crate::distill::{distill_stdin, exec_and_distill, find_in_log_with_jev};
 use crate::jev::JevClient;
 use crate::scorer::{LocalScorerWeights, ScorerMode};
 use crate::transcript::{
-    parse_any_transcript, read_latest_usage, resolve_transcript_path, TranscriptFormat,
+    discover_recent_transcripts, parse_any_transcript, read_latest_usage, resolve_transcript_path,
+    TranscriptFormat,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -520,15 +521,20 @@ fn run_stats(args: &[String]) -> ExitCode {
 fn run_xray(args: &[String]) -> ExitCode {
     if args.is_empty() {
         eprintln!(
-            "usage: agy-jev-compact xray <transcript-path|conversation-id> [--top <n>] [--format auto|agy|claude|codex] [--json]"
+            "usage: agy-jev-compact xray <transcript-path|conversation-id> [--top <n>] [--format auto|agy|claude|codex|pi] [--retune] [--force] [--json]\n       agy-jev-compact xray --retune --all [--sessions <n>] [--force] [--json]"
         );
         return ExitCode::from(2);
     }
-    let target = &args[0];
+
+    let mut target: Option<String> = None;
     let mut top_n = 10usize;
     let mut fmt = TranscriptFormat::Auto;
     let mut as_json = false;
-    let mut i = 1;
+    let mut retune = false;
+    let mut all_sessions = false;
+    let mut max_sessions = 8usize;
+    let mut force = false;
+    let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--top" if i + 1 < args.len() => {
@@ -541,15 +547,117 @@ fn run_xray(args: &[String]) -> ExitCode {
                 fmt = TranscriptFormat::parse_flag(&args[i + 1]);
                 i += 2;
             }
+            "--sessions" if i + 1 < args.len() => {
+                if let Ok(n) = args[i + 1].parse::<usize>() {
+                    max_sessions = n.clamp(1, 50);
+                }
+                i += 2;
+            }
+            "--retune" => {
+                retune = true;
+                i += 1;
+            }
+            "--all" => {
+                all_sessions = true;
+                i += 1;
+            }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
             "--json" => {
                 as_json = true;
+                i += 1;
+            }
+            other if !other.starts_with('-') && target.is_none() => {
+                target = Some(other.to_string());
                 i += 1;
             }
             _ => i += 1,
         }
     }
 
-    let path = match resolve_transcript_path(target) {
+    if all_sessions {
+        let cwd = env::current_dir().ok();
+        let cfg = Config::load(cwd.as_deref());
+        let Some(api_key) = cfg.api_key.as_deref() else {
+            eprintln!("xray --retune --all requires TYPESAFE_API_KEY (run `agy-jev-compact init`).");
+            return ExitCode::from(1);
+        };
+        let jev = JevClient::new(
+            api_key.to_string(),
+            Some(cfg.model.clone()),
+            Some(cfg.base_url.clone()),
+        );
+        let paths = discover_recent_transcripts(max_sessions);
+        if paths.is_empty() {
+            eprintln!("no local transcripts found across Antigravity, Claude Code, Codex, or Pi.");
+            return ExitCode::from(1);
+        }
+
+        let mut audits = Vec::new();
+        for p in &paths {
+            let Ok((messages, detected)) = parse_any_transcript(p, fmt, None) else {
+                continue;
+            };
+            let label = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("transcript")
+                .to_string();
+            let fmt_str = format!("{detected:?}");
+            match xray::audit_session_for_retune(&label, &fmt_str, &messages, &jev, 4) {
+                Ok(audit) if audit.scored_calls > 0 => {
+                    if !as_json {
+                        println!(
+                            "  [{:<6}] {:<32} {:>3} calls | Jev {:>3} keep / {:>3} drop | local agree {:>5.1}% (FD:{}, FK:{}) {}ms",
+                            audit.format,
+                            label.chars().take(32).collect::<String>(),
+                            audit.scored_calls,
+                            audit.jev_kept_calls,
+                            audit.jev_dropped_calls,
+                            audit.agreement_pct,
+                            audit.false_drops,
+                            audit.false_keeps,
+                            audit.elapsed_ms,
+                        );
+                    }
+                    audits.push(audit);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    if !as_json {
+                        eprintln!("  skip {}: {e}", p.display());
+                    }
+                }
+            }
+        }
+
+        let train_res = scorer::train_from_samples(force);
+        if as_json {
+            let payload = serde_json::json!({
+                "sessions_scanned": paths.len(),
+                "audits": audits,
+                "train": train_res.as_ref().ok(),
+                "train_error": train_res.as_ref().err(),
+            });
+            println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+        } else {
+            println!();
+            match train_res {
+                Ok(rep) => print!("{}", xray::render_train_report(&rep)),
+                Err(e) => eprintln!("retune: {e}"),
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let Some(target_str) = target else {
+        eprintln!("xray requires a <transcript-path|conversation-id> (or pass --retune --all)");
+        return ExitCode::from(2);
+    };
+
+    let path = match resolve_transcript_path(&target_str) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{e}");
@@ -564,10 +672,52 @@ fn run_xray(args: &[String]) -> ExitCode {
         }
     };
     let report = xray::build_xray(&messages, top_n);
+
+    if !retune {
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+        } else {
+            println!("[format: {:?}] {}", detected, xray::render_xray(&report));
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let cwd = env::current_dir().ok();
+    let cfg = Config::load(cwd.as_deref());
+    let Some(api_key) = cfg.api_key.as_deref() else {
+        eprintln!("xray --retune requires TYPESAFE_API_KEY (run `agy-jev-compact init`).");
+        return ExitCode::from(1);
+    };
+    let jev = JevClient::new(
+        api_key.to_string(),
+        Some(cfg.model.clone()),
+        Some(cfg.base_url.clone()),
+    );
+    let fmt_str = format!("{detected:?}");
+    let audit = match xray::audit_session_for_retune(&target_str, &fmt_str, &messages, &jev, 6) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("retune audit failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let train_res = scorer::train_from_samples(force);
+
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+        let payload = serde_json::json!({
+            "xray": report,
+            "audit": audit,
+            "train": train_res.as_ref().ok(),
+            "train_error": train_res.as_ref().err(),
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
     } else {
         println!("[format: {:?}] {}", detected, xray::render_xray(&report));
+        println!("{}", xray::render_retune_audit(&audit));
+        match train_res {
+            Ok(rep) => print!("{}", xray::render_train_report(&rep)),
+            Err(e) => eprintln!("retune: {e}"),
+        }
     }
     ExitCode::SUCCESS
 }
@@ -690,31 +840,26 @@ fn run_toggle(args: &[String], enabled: bool) -> ExitCode {
 }
 
 fn run_train(args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "--reset") {
+        match LocalScorerWeights::reset() {
+            Ok(Some(p)) => {
+                println!("Removed custom weights ({}); reverted to built-in 128B defaults.", p.display());
+                return ExitCode::SUCCESS;
+            }
+            Ok(None) => {
+                println!("Already using built-in 128B default weights.");
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("train --reset: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
     let force = args.iter().any(|a| a == "--force");
     match scorer::train_from_samples(force) {
         Ok(rep) => {
-            println!(
-                "agy-jev-compact train ({} samples, {} held-out val):",
-                rep.total_samples, rep.val_samples
-            );
-            println!(
-                "  held-out Brier:      {:.4} -> {:.4}",
-                rep.brier_before, rep.brier_after
-            );
-            println!(
-                "  Jev call agreement:  {:.1}% -> {:.1}%",
-                rep.agree_call_before * 100.0,
-                rep.agree_call_after * 100.0
-            );
-            println!(
-                "  Jev result agree:    {:.1}% -> {:.1}%",
-                rep.agree_result_before * 100.0,
-                rep.agree_result_after * 100.0
-            );
-            match rep.saved_path {
-                Some(p) => println!("  saved updated weights to {}", p.display()),
-                None => println!("  kept existing weights (held-out Brier did not improve; pass --force to save anyway)"),
-            }
+            print!("{}", xray::render_train_report(&rep));
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -797,9 +942,11 @@ fn print_help() {
                                                                      Score transcript with Jev & emit verbatim anchors\n\
            agy-jev-compact status <path|conv-id>                     O(1) token usage & tool-bloat report\n\
            agy-jev-compact stats [conv-id] [--json]                  Cumulative token savings report\n\
-           agy-jev-compact xray <path|conv-id> [--top N] [--format]  Rank heaviest tool calls (agy/claude/codex/pi)\n\
+           agy-jev-compact xray <path|conv-id> [--top N] [--format] [--retune] [--force] [--json]\n\
+                                                                     Rank heaviest tool calls & optionally audit/retune local weights\n\
+           agy-jev-compact xray --retune --all [--sessions N]        Harvest recent agy/claude/codex/pi sessions & retune 128B weights\n\
            agy-jev-compact enable|disable [conv-id]                  Toggle hooks for a single conversation\n\
-           agy-jev-compact train [--force]                           Distill logged Jev scores into local 128B weights\n\
+           agy-jev-compact train [--force] [--reset]                 Distill logged Jev scores into local 128B weights (or reset)\n\
            agy-jev-compact init [--api-key KEY] [--no-install]       Interactive setup & plugin install wizard\n\
            agy-jev-compact doctor                                    Verify binary, shell, key discovery, and config\n"
     );

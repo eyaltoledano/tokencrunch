@@ -1,7 +1,11 @@
 use serde::Serialize;
 use std::collections::HashMap;
 
-use crate::compact::{estimate_tokens, Message};
+use crate::compact::{
+    collect_tool_calls, compact_with_mode, estimate_tokens, CallAction, CompactOptions, Message,
+};
+use crate::jev::JevAsker;
+use crate::scorer::{extract_all_features, LocalScorerWeights, ScorerMode, TrainReport};
 
 #[derive(Debug, Serialize)]
 pub struct ToolCallCost {
@@ -205,6 +209,232 @@ fn format_k(n: usize) -> String {
     } else {
         format!("{n}")
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RetuneMismatch {
+    pub tool: String,
+    pub input_preview: String,
+    pub chars: usize,
+    pub kind: String, // "false_drop" | "false_keep"
+    pub local_call: f64,
+    pub local_result: f64,
+    pub jev_call: f64,
+    pub jev_result: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RetuneSessionAudit {
+    pub label: String,
+    pub format: String,
+    pub scored_calls: usize,
+    pub jev_kept_calls: usize,
+    pub jev_dropped_calls: usize,
+    pub jev_requests: usize,
+    pub elapsed_ms: u64,
+    pub agreement_pct: f64,
+    pub false_drops: usize,
+    pub false_keeps: usize,
+    pub top_mismatches: Vec<RetuneMismatch>,
+}
+
+/// Runs Jev on a parsed transcript (recording numeric distillation samples automatically)
+/// and audits where the current 128B local scorer disagrees with Jev.
+pub fn audit_session_for_retune(
+    label: &str,
+    format: &str,
+    messages: &[Message],
+    jev: &dyn JevAsker,
+    top_mismatches: usize,
+) -> Result<RetuneSessionAudit, String> {
+    let opts = CompactOptions::default();
+    let weights = LocalScorerWeights::load();
+    let calls = collect_tool_calls(messages, opts.preserve_recent_messages);
+    let feats = extract_all_features(messages, &calls, &opts.goal);
+
+    let comp = compact_with_mode(messages, Some(jev), &opts, ScorerMode::Jev)?;
+
+    let mut call_by_id: HashMap<&str, (&str, String, usize)> = HashMap::new();
+    for c in &calls {
+        call_by_id.insert(
+            c.id.as_str(),
+            (
+                c.tool.as_str(),
+                summarize_tool_input(&c.input),
+                c.result_chars,
+            ),
+        );
+    }
+
+    let mut scored = 0usize;
+    let mut jev_kept = 0usize;
+    let mut jev_dropped = 0usize;
+    let mut agreed = 0usize;
+    let mut false_drops = 0usize;
+    let mut false_keeps = 0usize;
+    let mut mismatches: Vec<RetuneMismatch> = Vec::new();
+
+    for d in &comp.decisions {
+        if d.reason == crate::compact::CallReason::Pinned {
+            continue;
+        }
+        let Some(x) = feats.get(&d.id) else {
+            continue;
+        };
+        scored += 1;
+        let jev_keep = d.action != CallAction::DropCall;
+        if jev_keep {
+            jev_kept += 1;
+        } else {
+            jev_dropped += 1;
+        }
+
+        let (lc, lr) = weights.predict(x);
+        let local_keep = lc >= opts.keep_threshold;
+        if local_keep == jev_keep {
+            agreed += 1;
+        } else {
+            let kind = if !local_keep && jev_keep {
+                false_drops += 1;
+                "false_drop"
+            } else {
+                false_keeps += 1;
+                "false_keep"
+            };
+            let (tool, preview, chars) = call_by_id
+                .get(d.id.as_str())
+                .cloned()
+                .unwrap_or((d.tool.as_str(), String::new(), 0));
+            mismatches.push(RetuneMismatch {
+                tool: tool.to_string(),
+                input_preview: preview,
+                chars,
+                kind: kind.to_string(),
+                local_call: lc,
+                local_result: lr,
+                jev_call: d.keep_call,
+                jev_result: d.keep_result,
+            });
+        }
+    }
+
+    // Prioritize false drops (higher risk) then largest char impact
+    mismatches.sort_by(|a, b| {
+        let pa = if a.kind == "false_drop" { 0u8 } else { 1u8 };
+        let pb = if b.kind == "false_drop" { 0u8 } else { 1u8 };
+        pa.cmp(&pb).then_with(|| b.chars.cmp(&a.chars))
+    });
+    mismatches.truncate(top_mismatches);
+
+    let agreement_pct = if scored > 0 {
+        (agreed as f64 * 100.0) / scored as f64
+    } else {
+        100.0
+    };
+
+    Ok(RetuneSessionAudit {
+        label: label.to_string(),
+        format: format.to_string(),
+        scored_calls: scored,
+        jev_kept_calls: jev_kept,
+        jev_dropped_calls: jev_dropped,
+        jev_requests: comp.stats.requests,
+        elapsed_ms: comp.stats.ms,
+        agreement_pct,
+        false_drops,
+        false_keeps,
+        top_mismatches: mismatches,
+    })
+}
+
+pub fn render_retune_audit(audit: &RetuneSessionAudit) -> String {
+    let mut out = String::with_capacity(1024);
+    out.push_str(&format!(
+        "Local vs Jev audit ({} · {}): {} scored calls | Jev kept {} / dropped {} ({} req, {}ms)\n",
+        audit.label,
+        audit.format,
+        audit.scored_calls,
+        audit.jev_kept_calls,
+        audit.jev_dropped_calls,
+        audit.jev_requests,
+        audit.elapsed_ms,
+    ));
+    out.push_str(&format!(
+        "  agreement: {:.1}% | false drops: {} | false keeps: {}\n",
+        audit.agreement_pct, audit.false_drops, audit.false_keeps
+    ));
+    if !audit.top_mismatches.is_empty() {
+        out.push_str("  top disagreements (false drops shown first):\n");
+        for m in &audit.top_mismatches {
+            let tag = if m.kind == "false_drop" {
+                "FALSE_DROP"
+            } else {
+                "FALSE_KEEP"
+            };
+            out.push_str(&format!(
+                "    [{tag}] {:<14} local={:.2}/{:.2} vs jev={:.2}/{:.2} ({:>5} chars) {}\n",
+                m.tool,
+                m.local_call,
+                m.local_result,
+                m.jev_call,
+                m.jev_result,
+                format_k(m.chars),
+                m.input_preview
+            ));
+        }
+    }
+    out
+}
+
+pub fn render_train_report(rep: &TrainReport) -> String {
+    let mut out = String::with_capacity(1024);
+    out.push_str(&format!(
+        "128B local scorer retune ({} total samples, {} held-out val):\n",
+        rep.total_samples, rep.val_samples
+    ));
+    out.push_str(&format!(
+        "  class balance:       call {} keep / {} drop · result {} keep / {} drop\n",
+        rep.keep_call_samples,
+        rep.drop_call_samples,
+        rep.keep_result_samples,
+        rep.drop_result_samples
+    ));
+    out.push_str(&format!(
+        "  held-out Brier:      {:.4} -> {:.4}\n",
+        rep.brier_before, rep.brier_after
+    ));
+    out.push_str(&format!(
+        "  Jev call agreement:  {:.1}% -> {:.1}%\n",
+        rep.agree_call_before * 100.0,
+        rep.agree_call_after * 100.0
+    ));
+    out.push_str(&format!(
+        "  Jev result agree:    {:.1}% -> {:.1}%\n",
+        rep.agree_result_before * 100.0,
+        rep.agree_result_after * 100.0
+    ));
+    out.push_str(&format!(
+        "  false-drop rate:     {:.1}% -> {:.1}%\n",
+        rep.false_drop_before * 100.0,
+        rep.false_drop_after * 100.0
+    ));
+    if !rep.top_deltas.is_empty() {
+        out.push_str("  top weight shifts:   ");
+        let parts: Vec<String> = rep
+            .top_deltas
+            .iter()
+            .take(4)
+            .map(|d| format!("{}({:+.2}/{:+.2})", d.name, d.call_delta, d.result_delta))
+            .collect();
+        out.push_str(&parts.join(", "));
+        out.push('\n');
+    }
+    match (&rep.saved_path, &rep.skipped_reason) {
+        (Some(p), _) => out.push_str(&format!("  saved updated weights -> {}\n", p.display())),
+        (None, Some(reason)) => out.push_str(&format!("  weights unchanged: {reason}\n")),
+        (None, None) => out.push_str("  weights unchanged.\n"),
+    }
+    out
 }
 
 #[cfg(test)]

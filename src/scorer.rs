@@ -9,6 +9,32 @@ use crate::config::{home_dir, plugin_data_dir};
 
 pub const NUM_FEATURES: usize = 16;
 
+pub const FEATURE_NAMES: [&str; NUM_FEATURES] = [
+    "bias",
+    "recency",
+    "is_error",
+    "is_unresolved_error",
+    "is_resolved_error",
+    "is_superseded_read",
+    "is_mutating_tool",
+    "is_read_tool",
+    "is_cmd_tool",
+    "is_search_tool",
+    "path_active",
+    "goal_input_overlap",
+    "goal_result_overlap",
+    "log_result_size",
+    "already_distilled",
+    "is_early_anchor",
+];
+
+/// Minimum kept (`>=0.5`) AND dropped (`<0.5`) examples required before `train` will overwrite
+/// weights automatically, preventing single-session all-drop collapse.
+pub const MIN_CLASS_SAMPLES: usize = 10;
+
+/// Penalize false drops (dropping something Jev kept) 2.5x harder than false keeps.
+const FALSE_DROP_WEIGHT: f64 = 2.5;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ScorerMode {
@@ -123,6 +149,18 @@ impl LocalScorerWeights {
         let json = serde_json::to_string_pretty(self).map_err(|e| format!("serialize: {e}"))?;
         fs::write(&path, json).map_err(|e| format!("write {}: {e}", path.display()))?;
         Ok(path)
+    }
+
+    pub fn reset() -> Result<Option<PathBuf>, String> {
+        let Some(path) = Self::weights_path() else {
+            return Ok(None);
+        };
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+            Ok(Some(path))
+        } else {
+            Ok(None)
+        }
     }
 
     #[inline]
@@ -374,26 +412,42 @@ pub fn record_distill_samples(samples: &[DistillSample]) {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize)]
+pub struct FeatureDelta {
+    pub name: String,
+    pub call_delta: f32,
+    pub result_delta: f32,
+}
+
+#[derive(Debug, Serialize)]
 pub struct TrainReport {
     pub total_samples: usize,
     pub val_samples: usize,
+    pub keep_call_samples: usize,
+    pub drop_call_samples: usize,
+    pub keep_result_samples: usize,
+    pub drop_result_samples: usize,
     pub brier_before: f64,
     pub brier_after: f64,
     pub agree_call_before: f64,
     pub agree_call_after: f64,
     pub agree_result_before: f64,
     pub agree_result_after: f64,
+    pub false_drop_before: f64,
+    pub false_drop_after: f64,
+    pub top_deltas: Vec<FeatureDelta>,
+    pub skipped_reason: Option<String>,
     pub saved_path: Option<PathBuf>,
 }
 
 /// Pure-Rust L2-regularized logistic regression distillation from logged Jev decisions.
-/// Uses an 80/20 held-out chronological split and ONLY saves new weights if held-out Brier improves.
+/// Uses an 80/20 held-out chronological split, asymmetric false-drop penalty (2.5x),
+/// and a class-balance guard (requires both keep & drop examples) before saving weights.
 pub fn train_from_samples(force_save: bool) -> Result<TrainReport, String> {
     let path = samples_path();
     let raw = fs::read_to_string(&path).map_err(|_| {
         format!(
-            "no Jev distillation samples found yet at {} (run `compact` with Jev first)",
+            "no Jev distillation samples found yet at {} (run `compact` or `xray --retune` first)",
             path.display()
         )
     })?;
@@ -402,6 +456,10 @@ pub fn train_from_samples(force_save: bool) -> Result<TrainReport, String> {
         .lines()
         .filter_map(|l| serde_json::from_str::<DistillSample>(l).ok())
         .collect();
+    train_from_slice(&samples, force_save)
+}
+
+pub fn train_from_slice(samples: &[DistillSample], force_save: bool) -> Result<TrainReport, String> {
     if samples.len() < 20 {
         return Err(format!(
             "need at least 20 Jev-labeled samples to train safely (currently have {})",
@@ -409,43 +467,90 @@ pub fn train_from_samples(force_save: bool) -> Result<TrainReport, String> {
         ));
     }
 
+    let keep_call_samples = samples.iter().filter(|s| s.y_call >= 0.5).count();
+    let drop_call_samples = samples.len() - keep_call_samples;
+    let keep_result_samples = samples.iter().filter(|s| s.y_result >= 0.5).count();
+    let drop_result_samples = samples.len() - keep_result_samples;
+
+    let balanced = keep_call_samples >= MIN_CLASS_SAMPLES
+        && drop_call_samples >= MIN_CLASS_SAMPLES
+        && keep_result_samples >= MIN_CLASS_SAMPLES
+        && drop_result_samples >= MIN_CLASS_SAMPLES;
+
     let split = (samples.len() * 4) / 5;
     let (train, val) = samples.split_at(split);
 
     let baseline = LocalScorerWeights::load();
-    let (brier_before, agree_call_before, agree_result_before) = eval_weights(&baseline, val);
+    let (brier_before, agree_call_before, agree_result_before, false_drop_before) =
+        eval_weights(&baseline, val);
 
     let mut candidate = baseline.clone();
     fit_head(&mut candidate.w_call, train, |s| s.y_call as f64);
     fit_head(&mut candidate.w_result, train, |s| s.y_result as f64);
     candidate.trained_samples = samples.len();
 
-    let (brier_after, agree_call_after, agree_result_after) = eval_weights(&candidate, val);
-    let improved = brier_after + 1e-4 < brier_before;
+    let (brier_after, agree_call_after, agree_result_after, false_drop_after) =
+        eval_weights(&candidate, val);
+    let improved = brier_after + 1e-4 < brier_before
+        && false_drop_after <= false_drop_before + 0.05;
 
-    let saved_path = if improved || force_save {
-        Some(candidate.save()?)
+    let mut top_deltas: Vec<FeatureDelta> = (0..NUM_FEATURES)
+        .map(|i| FeatureDelta {
+            name: FEATURE_NAMES[i].to_string(),
+            call_delta: candidate.w_call[i] - baseline.w_call[i],
+            result_delta: candidate.w_result[i] - baseline.w_result[i],
+        })
+        .collect();
+    top_deltas.sort_by(|a, b| {
+        let ma = a.call_delta.abs().max(a.result_delta.abs());
+        let mb = b.call_delta.abs().max(b.result_delta.abs());
+        mb.partial_cmp(&ma).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    top_deltas.truncate(6);
+
+    let (saved_path, skipped_reason) = if !balanced && !force_save {
+        (
+            None,
+            Some(format!(
+                "class-balance guard: need >= {MIN_CLASS_SAMPLES} kept AND dropped examples for both call/result (have call {keep_call_samples} keep / {drop_call_samples} drop, result {keep_result_samples} keep / {drop_result_samples} drop). Run `xray --retune --all` across more sessions or pass --force."
+            )),
+        )
+    } else if improved || force_save {
+        (Some(candidate.save()?), None)
     } else {
-        None
+        (
+            None,
+            Some(
+                "held-out Brier did not improve (or false-drop rate regressed); kept existing weights (pass --force to save anyway)"
+                    .to_string(),
+            ),
+        )
     };
 
     Ok(TrainReport {
         total_samples: samples.len(),
         val_samples: val.len(),
+        keep_call_samples,
+        drop_call_samples,
+        keep_result_samples,
+        drop_result_samples,
         brier_before,
         brier_after,
         agree_call_before,
         agree_call_after,
         agree_result_before,
         agree_result_after,
+        false_drop_before,
+        false_drop_after,
+        top_deltas,
+        skipped_reason,
         saved_path,
     })
 }
 
 fn fit_head(w: &mut [f32; NUM_FEATURES], train: &[DistillSample], label: impl Fn(&DistillSample) -> f64) {
     let lr = 0.12_f64;
-    let l2 = 0.01_f64;
-    let n = train.len().max(1) as f64;
+    let l2 = 0.02_f64;
     let mut wf = [0.0_f64; NUM_FEATURES];
     for i in 0..NUM_FEATURES {
         wf[i] = w[i] as f64;
@@ -453,20 +558,25 @@ fn fit_head(w: &mut [f32; NUM_FEATURES], train: &[DistillSample], label: impl Fn
 
     for _epoch in 0..250 {
         let mut grad = [0.0_f64; NUM_FEATURES];
+        let mut w_sum = 0.0_f64;
         for s in train {
             let mut z = 0.0_f64;
             for i in 0..NUM_FEATURES {
                 z += wf[i] * (s.x[i] as f64);
             }
             let p = sigmoid(z);
-            let err = p - label(s);
+            let y = label(s);
+            let sample_w = if y >= 0.5 { FALSE_DROP_WEIGHT } else { 1.0 };
+            let err = (p - y) * sample_w;
+            w_sum += sample_w;
             for i in 0..NUM_FEATURES {
                 grad[i] += err * (s.x[i] as f64);
             }
         }
+        let denom = w_sum.max(1.0);
         for i in 0..NUM_FEATURES {
             let reg = if i == 0 { 0.0 } else { l2 * wf[i] };
-            wf[i] -= lr * (grad[i] / n + reg);
+            wf[i] -= lr * (grad[i] / denom + reg);
         }
     }
 
@@ -475,13 +585,15 @@ fn fit_head(w: &mut [f32; NUM_FEATURES], train: &[DistillSample], label: impl Fn
     }
 }
 
-fn eval_weights(w: &LocalScorerWeights, val: &[DistillSample]) -> (f64, f64, f64) {
+fn eval_weights(w: &LocalScorerWeights, val: &[DistillSample]) -> (f64, f64, f64, f64) {
     if val.is_empty() {
-        return (0.0, 0.0, 0.0);
+        return (0.0, 0.0, 0.0, 0.0);
     }
     let mut brier = 0.0_f64;
     let mut ok_call = 0usize;
     let mut ok_res = 0usize;
+    let mut pos_total = 0usize;
+    let mut false_drops = 0usize;
     for s in val {
         let (pc, pr) = w.predict(&s.x);
         let yc = s.y_call as f64;
@@ -493,9 +605,26 @@ fn eval_weights(w: &LocalScorerWeights, val: &[DistillSample]) -> (f64, f64, f64
         if (pr >= 0.5) == (yr >= 0.5) {
             ok_res += 1;
         }
+        if yc >= 0.5 {
+            pos_total += 1;
+            if pc < 0.5 {
+                false_drops += 1;
+            }
+        }
+        if yr >= 0.5 {
+            pos_total += 1;
+            if pr < 0.5 {
+                false_drops += 1;
+            }
+        }
     }
     let n = val.len() as f64;
-    (brier / (2.0 * n), ok_call as f64 / n, ok_res as f64 / n)
+    let fd_rate = if pos_total > 0 {
+        false_drops as f64 / pos_total as f64
+    } else {
+        0.0
+    };
+    (brier / (2.0 * n), ok_call as f64 / n, ok_res as f64 / n, fd_rate)
 }
 
 #[cfg(test)]
@@ -597,5 +726,30 @@ mod tests {
         let (c3, r3) = w.predict(&feats["t3"]);
         assert!(c1 < 0.35 && r1 < 0.20, "superseded big read should drop: c1={c1}, r1={r1}");
         assert!(c3 > 0.70 && r3 > 0.70, "unresolved solver error should keep: c3={c3}, r3={r3}");
+    }
+
+    #[test]
+    fn class_balance_guard_blocks_all_drop_collapse() {
+        let mut samples = Vec::new();
+        for _ in 0..40 {
+            let mut x = [0.0_f32; NUM_FEATURES];
+            x[0] = 1.0;
+            x[1] = 0.5;
+            samples.push(DistillSample {
+                x,
+                y_call: 0.0,
+                y_result: 0.0,
+            });
+        }
+        let rep = train_from_slice(&samples, false).expect("train report");
+        assert!(rep.saved_path.is_none(), "must not save on all-drop dataset");
+        assert!(
+            rep.skipped_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("class-balance guard"),
+            "expected class-balance guard message, got {:?}",
+            rep.skipped_reason
+        );
     }
 }

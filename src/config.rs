@@ -30,6 +30,7 @@ pub struct Config {
     pub enable_loop_guard: bool,
     pub loop_guard_max_failures: usize,
     pub opt_in_only: bool,
+    pub scorer_mode: String,
     pub extra_error_patterns: Vec<String>,
     pub extra_noise_patterns: Vec<String>,
     pub extra_skip_commands: Vec<String>,
@@ -71,6 +72,7 @@ impl Default for Config {
             enable_loop_guard: true,
             loop_guard_max_failures: 2,
             opt_in_only: false,
+            scorer_mode: "hybrid".to_string(),
             extra_error_patterns: Vec::new(),
             extra_noise_patterns: Vec::new(),
             extra_skip_commands: Vec::new(),
@@ -153,6 +155,11 @@ impl Config {
         }
         if let Some(v) = env_bool("AGY_JEV_OPT_IN_ONLY") {
             cfg.opt_in_only = v;
+        }
+        if let Ok(v) = env::var("AGY_JEV_SCORER") {
+            if !v.trim().is_empty() {
+                cfg.scorer_mode = v.trim().to_ascii_lowercase();
+            }
         }
 
         if cfg.api_key.as_deref().map(str::is_empty).unwrap_or(true) {

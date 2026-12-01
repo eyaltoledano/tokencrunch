@@ -1,6 +1,6 @@
 [package]
 name = "agy-jev-compact"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Ultra-fast Rust context bloat reducer, Code Mode MCP, and Jev verbatim anchor compactor for Google Antigravity (agy)"
 license = "MIT"

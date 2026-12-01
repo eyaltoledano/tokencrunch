@@ -7,6 +7,7 @@ mod jev;
 mod mcp;
 mod metrics;
 mod narrow;
+mod scorer;
 mod transcript;
 mod xray;
 
@@ -16,10 +17,11 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 use crate::anchors::write_anchors_artifact;
-use crate::compact::{compact, CompactOptions};
+use crate::compact::{compact_with_mode, CompactOptions};
 use crate::config::Config;
 use crate::distill::{distill_stdin, exec_and_distill, find_in_log_with_jev};
 use crate::jev::JevClient;
+use crate::scorer::{LocalScorerWeights, ScorerMode};
 use crate::transcript::{
     parse_any_transcript, read_latest_usage, resolve_transcript_path, TranscriptFormat,
 };
@@ -56,6 +58,7 @@ fn main() -> ExitCode {
         "xray" => run_xray(&args[1..]),
         "enable" => run_toggle(&args[1..], true),
         "disable" => run_toggle(&args[1..], false),
+        "train" => run_train(&args[1..]),
         "init" => run_init(&args[1..]),
         "doctor" => run_doctor(),
         "version" | "--version" | "-V" => {
@@ -304,13 +307,14 @@ fn run_find(args: &[String]) -> ExitCode {
 fn run_compact(args: &[String]) -> ExitCode {
     if args.is_empty() {
         eprintln!(
-            "usage: agy-jev-compact compact <transcript-path|conversation-id> [--format auto|agy|claude|codex] [--anchors-out <path>] [--json]"
+            "usage: agy-jev-compact compact <transcript-path|conversation-id> [--format auto|agy|claude|codex|pi] [--scorer hybrid|local|jev] [--anchors-out <path>] [--json]"
         );
         return ExitCode::from(2);
     }
     let target = &args[0];
     let mut anchors_out: Option<PathBuf> = None;
     let mut fmt = TranscriptFormat::Auto;
+    let mut scorer_override: Option<ScorerMode> = None;
     let mut as_json = false;
     let mut i = 1;
     while i < args.len() {
@@ -321,6 +325,10 @@ fn run_compact(args: &[String]) -> ExitCode {
             }
             "--format" if i + 1 < args.len() => {
                 fmt = TranscriptFormat::parse_flag(&args[i + 1]);
+                i += 2;
+            }
+            "--scorer" if i + 1 < args.len() => {
+                scorer_override = Some(ScorerMode::parse_str(&args[i + 1]));
                 i += 2;
             }
             "--json" => {
@@ -340,10 +348,11 @@ fn run_compact(args: &[String]) -> ExitCode {
     };
 
     let cfg = Config::load(None);
-    let Some(api_key) = cfg.api_key.clone() else {
-        eprintln!("TYPESAFE_API_KEY is not configured (run `agy-jev-compact init` or set env var)");
+    let mode = scorer_override.unwrap_or_else(|| ScorerMode::parse_str(&cfg.scorer_mode));
+    if mode == ScorerMode::Jev && cfg.api_key.is_none() {
+        eprintln!("TYPESAFE_API_KEY is not configured (use `--scorer local` for offline mode, or run `agy-jev-compact init`)");
         return ExitCode::from(1);
-    };
+    }
 
     let (messages, _) = match parse_any_transcript(&path, fmt, None) {
         Ok(m) => m,
@@ -357,7 +366,11 @@ fn run_compact(args: &[String]) -> ExitCode {
         .map(|u| u.total_context_tokens)
         .unwrap_or(0);
 
-    let client = JevClient::new(api_key, Some(cfg.model), Some(cfg.base_url));
+    let client = cfg
+        .api_key
+        .as_ref()
+        .map(|k| JevClient::new(k.clone(), Some(cfg.model.clone()), Some(cfg.base_url.clone())));
+    let asker: Option<&dyn jev::JevAsker> = client.as_ref().map(|c| c as &dyn jev::JevAsker);
     let opts = CompactOptions {
         goal: String::new(),
         keep_threshold: cfg.keep_threshold,
@@ -367,7 +380,7 @@ fn run_compact(args: &[String]) -> ExitCode {
         truncate_head_chars: cfg.truncate_head_chars,
     };
 
-    let result = match compact(&messages, &client, &opts) {
+    let result = match compact_with_mode(&messages, asker, &opts, mode) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("compaction error: {e}");
@@ -390,7 +403,7 @@ fn run_compact(args: &[String]) -> ExitCode {
     } else {
         let pct = (result.stats.reduction_ratio() * 100.0).round() as usize;
         println!(
-            "agy-jev-compact: {pct}% reduction ({} -> {} chars) | {} calls ({} kept, {} truncated, {} dropped, {} pinned) | state ~{} tok ({}) in {} req ({}ms)",
+            "agy-jev-compact: {pct}% reduction ({} -> {} chars) | {} calls ({} kept, {} truncated, {} dropped, {} pinned) | scored {} local + {} Jev | state ~{} tok ({}) in {} req ({}ms)",
             result.stats.chars_before,
             result.stats.chars_after,
             result.stats.calls,
@@ -398,6 +411,8 @@ fn run_compact(args: &[String]) -> ExitCode {
             result.stats.results_dropped,
             result.stats.calls_dropped,
             result.stats.pinned,
+            result.stats.local_resolved,
+            result.stats.jev_resolved,
             result.stats.state_tokens,
             result.stats.state_stage,
             result.stats.requests,
@@ -674,6 +689,41 @@ fn run_toggle(args: &[String], enabled: bool) -> ExitCode {
     }
 }
 
+fn run_train(args: &[String]) -> ExitCode {
+    let force = args.iter().any(|a| a == "--force");
+    match scorer::train_from_samples(force) {
+        Ok(rep) => {
+            println!(
+                "agy-jev-compact train ({} samples, {} held-out val):",
+                rep.total_samples, rep.val_samples
+            );
+            println!(
+                "  held-out Brier:      {:.4} -> {:.4}",
+                rep.brier_before, rep.brier_after
+            );
+            println!(
+                "  Jev call agreement:  {:.1}% -> {:.1}%",
+                rep.agree_call_before * 100.0,
+                rep.agree_call_after * 100.0
+            );
+            println!(
+                "  Jev result agree:    {:.1}% -> {:.1}%",
+                rep.agree_result_before * 100.0,
+                rep.agree_result_after * 100.0
+            );
+            match rep.saved_path {
+                Some(p) => println!("  saved updated weights to {}", p.display()),
+                None => println!("  kept existing weights (held-out Brier did not improve; pass --force to save anyway)"),
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("train: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn run_doctor() -> ExitCode {
     let cwd = env::current_dir().ok();
     let cfg = Config::load(cwd.as_deref());
@@ -692,7 +742,17 @@ fn run_doctor() -> ExitCode {
     println!("  binary:          {exe}");
     println!("  shell:           {}", distill::resolve_shell());
     println!("  api_key:         {key_status}");
+    let weights = LocalScorerWeights::load();
     println!("  model / url:     {} @ {}", cfg.model, cfg.base_url);
+    println!(
+        "  scorer:          {} (local weights: {})",
+        cfg.scorer_mode,
+        if weights.trained_samples > 0 {
+            format!("distilled from {} Jev samples", weights.trained_samples)
+        } else {
+            "built-in 128B defaults".to_string()
+        }
+    );
     println!(
         "  session_active:  {} (optInOnly={})",
         cfg.is_active_for_session(conv_env.as_deref()),
@@ -739,6 +799,7 @@ fn print_help() {
            agy-jev-compact stats [conv-id] [--json]                  Cumulative token savings report\n\
            agy-jev-compact xray <path|conv-id> [--top N] [--format]  Rank heaviest tool calls (agy/claude/codex/pi)\n\
            agy-jev-compact enable|disable [conv-id]                  Toggle hooks for a single conversation\n\
+           agy-jev-compact train [--force]                           Distill logged Jev scores into local 128B weights\n\
            agy-jev-compact init [--api-key KEY] [--no-install]       Interactive setup & plugin install wizard\n\
            agy-jev-compact doctor                                    Verify binary, shell, key discovery, and config\n"
     );

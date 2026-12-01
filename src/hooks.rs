@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::anchors::write_anchors_artifact;
-use crate::compact::{compact, CompactOptions};
+use crate::compact::{compact_with_mode, CompactOptions};
 use crate::config::{plugin_data_dir, Config};
 use crate::jev::JevClient;
 use crate::metrics::{now_unix, prune_old_cache, record, MetricEvent};
 use crate::narrow::suggest_read_range;
+use crate::scorer::ScorerMode;
 use crate::transcript::{parse_agy_transcript, read_latest_usage, read_recent_user_prompts};
 
 #[derive(Debug, Deserialize)]
@@ -738,19 +739,20 @@ fn handle_post_invocation(payload: &HookInput, config: &Config) -> Value {
         return json!({});
     }
 
-    let Some(ref api_key) = config.api_key else {
-        return json!({});
-    };
-
     let Ok(messages) = parse_agy_transcript(transcript_path, Some(&payload.conversation_id)) else {
         return json!({});
     };
 
-    let client = JevClient::new(
-        api_key.clone(),
-        Some(config.model.clone()),
-        Some(config.base_url.clone()),
-    );
+    let client = config.api_key.as_ref().map(|api_key| {
+        JevClient::new(
+            api_key.clone(),
+            Some(config.model.clone()),
+            Some(config.base_url.clone()),
+        )
+    });
+    let asker: Option<&dyn crate::jev::JevAsker> =
+        client.as_ref().map(|c| c as &dyn crate::jev::JevAsker);
+    let mode = ScorerMode::parse_str(&config.scorer_mode);
     let opts = CompactOptions {
         goal: String::new(),
         keep_threshold: config.keep_threshold,
@@ -760,7 +762,7 @@ fn handle_post_invocation(payload: &HookInput, config: &Config) -> Value {
         truncate_head_chars: config.truncate_head_chars,
     };
 
-    let Ok(result) = compact(&messages, &client, &opts) else {
+    let Ok(result) = compact_with_mode(&messages, asker, &opts, mode) else {
         return json!({});
     };
 

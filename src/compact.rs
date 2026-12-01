@@ -4,6 +4,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use crate::jev::{noul_answer, JevAsker, JevQuestions, NoulQuestion};
+use crate::scorer::{
+    extract_all_features, record_distill_samples, DistillSample, LocalScorerWeights, ScorerMode,
+};
 
 pub const STATE_CONTEXT: &str = "A coding assistant conversation is being compacted to free context. `history` is the whole conversation so far, oldest first; tool outputs are replaced by a short `result` note and long texts may be abridged. Each question asks whether one tool call, or the full output of that call, still needs to stay in the history verbatim. Whatever is not kept is deleted permanently, but the assistant can always re-run a tool or re-read a file.";
 
@@ -131,6 +134,10 @@ pub struct CompactStats {
     pub state_tokens: usize,
     pub state_stage: String,
     pub requests: usize,
+    #[serde(default)]
+    pub local_resolved: usize,
+    #[serde(default)]
+    pub jev_resolved: usize,
     pub ms: u64,
 }
 
@@ -862,11 +869,26 @@ pub fn message_chars(msg: &Message) -> usize {
     total
 }
 
-/// Exact fast-jev-compaction algorithm running concurrent batches via `std::thread::scope`.
+/// Exact fast-jev-compaction algorithm (pure Jev mode; preserved for compatibility).
+#[allow(dead_code)]
 pub fn compact(
     messages: &[Message],
     asker: &dyn JevAsker,
     options: &CompactOptions,
+) -> Result<CompactResult, String> {
+    compact_with_mode(messages, Some(asker), options, ScorerMode::Jev)
+}
+
+/// Compacts a transcript using:
+/// - `ScorerMode::Local` (or `asker == None`): tiny 128-byte in-binary Rust model (<0.1ms, offline)
+/// - `ScorerMode::Hybrid`: confident keeps/drops resolved locally, ambiguous middle (`0.25..0.75`) sent to Jev
+/// - `ScorerMode::Jev`: all candidate calls sent to Jev concurrently
+/// Whenever Jev scores calls, logs numeric-only feature+label samples for `agy-jev-compact train`.
+pub fn compact_with_mode(
+    messages: &[Message],
+    asker: Option<&dyn JevAsker>,
+    options: &CompactOptions,
+    mode: ScorerMode,
 ) -> Result<CompactResult, String> {
     let started = Instant::now();
     let calls = collect_tool_calls(messages, options.preserve_recent_messages);
@@ -876,51 +898,113 @@ pub fn compact(
     let mut state_tokens = 0usize;
     let mut state_stage = String::new();
     let mut request_count = 0usize;
+    let mut local_resolved = 0usize;
+    let mut jev_resolved = 0usize;
     let mut answers: HashMap<String, (f64, f64)> = HashMap::new();
 
     if !candidates.is_empty() {
-        let fitted = fit_state(messages, &calls, options)?;
-        state_tokens = fitted.tokens;
-        state_stage = fitted.stage;
-        let batches = batch_calls(&candidates, state_tokens, options.max_request_tokens)?;
-        request_count = batches.len();
+        let effective_mode = if asker.is_none() {
+            ScorerMode::Local
+        } else {
+            mode
+        };
+        let features = extract_all_features(messages, &calls, &options.goal);
+        let weights = LocalScorerWeights::load();
 
-        let state_ref = &fitted.state;
-        let batch_results: Vec<Result<Vec<(String, (f64, f64))>, String>> =
-            std::thread::scope(|s| {
-                let handles: Vec<_> = batches
-                    .iter()
-                    .map(|batch| {
-                        s.spawn(move || {
-                            let mut qs: JevQuestions = BTreeMap::new();
-                            for call in batch {
-                                qs.extend(questions_for(call));
-                            }
-                            let resp = asker.ask(state_ref, &qs)?;
-                            let mut out = Vec::with_capacity(batch.len());
-                            for call in batch {
-                                let kc = noul_answer(&resp.answers, &format!("call_{}", call.id))?;
-                                let kr =
-                                    noul_answer(&resp.answers, &format!("result_{}", call.id))?;
-                                out.push((call.id.clone(), (kc, kr)));
-                            }
-                            Ok(out)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join()
-                            .map_err(|_| "Jev worker thread panicked".to_string())?
-                    })
-                    .collect()
-            });
-
-        for res in batch_results {
-            for (id, pair) in res? {
-                answers.insert(id, pair);
+        let jev_candidates: Vec<ToolCall> = match effective_mode {
+            ScorerMode::Local => {
+                state_stage = "local-model".to_string();
+                for c in &candidates {
+                    if let Some(x) = features.get(&c.id) {
+                        answers.insert(c.id.clone(), weights.predict(x));
+                        local_resolved += 1;
+                    }
+                }
+                Vec::new()
             }
+            ScorerMode::Hybrid => {
+                let mut uncertain = Vec::new();
+                for c in &candidates {
+                    if let Some(x) = features.get(&c.id) {
+                        let (pc, pr) = weights.predict(x);
+                        let confident_drop = pc < 0.25 && pr < 0.25;
+                        let confident_keep = pr > 0.75;
+                        let confident_trunc = pc > 0.75 && pr < 0.25;
+                        if confident_drop || confident_keep || confident_trunc {
+                            answers.insert(c.id.clone(), (pc, pr));
+                            local_resolved += 1;
+                        } else {
+                            uncertain.push(c.clone());
+                        }
+                    } else {
+                        uncertain.push(c.clone());
+                    }
+                }
+                if uncertain.is_empty() {
+                    state_stage = "local-confident".to_string();
+                }
+                uncertain
+            }
+            ScorerMode::Jev => candidates.clone(),
+        };
+
+        if let (Some(asker_ref), false) = (asker, jev_candidates.is_empty()) {
+            let fitted = fit_state(messages, &calls, options)?;
+            state_tokens = fitted.tokens;
+            state_stage = fitted.stage;
+            let batches = batch_calls(&jev_candidates, state_tokens, options.max_request_tokens)?;
+            request_count = batches.len();
+
+            let state_ref = &fitted.state;
+            let batch_results: Vec<Result<Vec<(String, (f64, f64))>, String>> =
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = batches
+                        .iter()
+                        .map(|batch| {
+                            s.spawn(move || {
+                                let mut qs: JevQuestions = BTreeMap::new();
+                                for call in batch {
+                                    qs.extend(questions_for(call));
+                                }
+                                let resp = asker_ref.ask(state_ref, &qs)?;
+                                let mut out = Vec::with_capacity(batch.len());
+                                for call in batch {
+                                    let kc =
+                                        noul_answer(&resp.answers, &format!("call_{}", call.id))?;
+                                    let kr = noul_answer(
+                                        &resp.answers,
+                                        &format!("result_{}", call.id),
+                                    )?;
+                                    out.push((call.id.clone(), (kc, kr)));
+                                }
+                                Ok(out)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join()
+                                .map_err(|_| "Jev worker thread panicked".to_string())?
+                        })
+                        .collect()
+                });
+
+            let mut distill_rows: Vec<DistillSample> = Vec::with_capacity(jev_candidates.len());
+            for res in batch_results {
+                for (id, pair) in res? {
+                    if let Some(x) = features.get(&id) {
+                        distill_rows.push(DistillSample {
+                            x: *x,
+                            y_call: pair.0 as f32,
+                            y_result: pair.1 as f32,
+                        });
+                    }
+                    answers.insert(id, pair);
+                    jev_resolved += 1;
+                }
+            }
+            record_distill_samples(&distill_rows);
         }
     }
 
@@ -951,6 +1035,8 @@ pub fn compact(
             state_tokens,
             state_stage,
             requests: request_count,
+            local_resolved,
+            jev_resolved,
             ms: started.elapsed().as_millis() as u64,
         },
         messages: kept_messages,

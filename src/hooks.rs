@@ -475,12 +475,13 @@ fn handle_pre_run_command(payload: &HookInput, tc: &HookToolCall, config: &Confi
         return allow();
     }
 
-    // Never rewrite unsandboxed commands (preserves exact user approval prefix matching)
-    if tc
-        .args
-        .get("BypassSandbox")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
+    // Optionally skip unsandboxed commands when `distillBypassSandbox: false`
+    if !config.distill_bypass_sandbox
+        && tc
+            .args
+            .get("BypassSandbox")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
     {
         return allow();
     }
@@ -880,6 +881,30 @@ mod tests {
         assert!(should_skip_cmd_wrap("cat <<EOF\nhi\nEOF"));
         assert!(!should_skip_cmd_wrap("cargo test --all"));
         assert!(!should_skip_cmd_wrap("git diff HEAD~3"));
+
+        // Verify distillBypassSandbox controls wrapping of BypassSandbox: true calls
+        let make_bypass = || HookInput {
+            hook_event_name: "PreToolUse".into(),
+            conversation_id: "c-bypass".into(),
+            transcript_path: String::new(),
+            artifact_directory_path: String::new(),
+            last_user_input: String::new(),
+            cwd: String::new(),
+            step_idx: 9,
+            error: String::new(),
+            tool_call: Some(HookToolCall {
+                name: "run_command".into(),
+                args: json!({"CommandLine": "git fetch origin", "BypassSandbox": true}),
+            }),
+        };
+        let mut cfg = Config::default();
+        assert!(cfg.distill_bypass_sandbox);
+        let wrapped = handle_pre_tool_use(&make_bypass(), &cfg);
+        assert!(wrapped.get("overwrite").is_some(), "BypassSandbox should wrap by default");
+
+        cfg.distill_bypass_sandbox = false;
+        let skipped = handle_pre_tool_use(&make_bypass(), &cfg);
+        assert!(skipped.get("overwrite").is_none(), "BypassSandbox should skip when disabled");
     }
 
     #[test]

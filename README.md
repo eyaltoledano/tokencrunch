@@ -23,12 +23,12 @@ Most tools wait until your context window is full and then summarize everything 
 
 | Layer | What it does | Measured result | Deep dive |
 | --- | --- | --- | --- |
-| **Streaming Command Distiller** | Spills `run_command`/`Bash` logs `>= 4 KB` verbatim; returns exact `L<start>-L<end>` errors, failing test names, `git diff` hunk maps, grouped `rg` hits. | **387.5 KB → 1.9 KB** (**99.5% saved**, ~98.7k tok) in **14.2 ms** | [docs/command-distiller.md](docs/command-distiller.md) |
+| **Streaming Command Distiller** | Spills `run_command`/`Bash` logs `>= 4 KB` verbatim (incl. `BypassSandbox: true`); strips git/Blender `\r` progress spam & passing GTest/CTest noise while keeping failures + metrics (`PSNR`/`ms`). | **387.5 KB → 1.9 KB** (**99.5% saved**, ~98.7k tok) in **14.2 ms** | [docs/command-distiller.md](docs/command-distiller.md) |
 | **Zero-Alloc BM25 + Local/Jev Finder** | `find <log\|dir> "<query>"` searches spilled logs or whole folders in milliseconds. | **10.6 ms** on **5.1 MB / 100k-line** log | [docs/command-distiller.md](docs/command-distiller.md) |
 | **Proactive `read_file` Narrower** | `<1 ms` offline exact-symbol fast path → Ettin-17M ONNX or Jev semantic block narrowing. | **2.32 ms** offline (`1–1000 → 505–575`, **93% saved**) | [docs/read-narrowing.md](docs/read-narrowing.md) |
 | **Code Mode MCP (`crunch_query`, `code_exec`)** | `0` startup tokens; replaces 10 sequential file reads with 1 batched query or local script. | **245 ms offline** (`ettin=0.84`) / **120 ms Jev** across 14 Rust files | [docs/code-mode-mcp.md](docs/code-mode-mcp.md) |
 | **Offline Ettin-17M ONNX + Hybrid Jev** | In-process `cross-encoder/ettin-reranker-17m-v1` (INT8, Apache-2.0, ~21 MB cached, zero server) + structural guards. | **96.0% agreement with Jev (`0` false drops)**; **88% offline cut** (`$0`) vs **91%** Jev; **3.68 ms** hook startup | [docs/local-scorer-and-retune.md](docs/local-scorer-and-retune.md) |
-| **Live Context Pruning (Pi / Oh-My-Pi)** | Prunes stale bulky tool results before LLM turns while preserving valid `toolCallId` pairing. | **960 KB → 619 KB** (**35.5% cut**, 201 results pruned) in **1.48 s** offline | [docs/harnesses.md](docs/harnesses.md) |
+| **Live Context Pruning (Pi / Oh-My-Pi)** | Prunes stale/superseded reads, collapses old succeeded `edit`/`write` payloads, and ages out older PNGs (keeps latest 3 live) with valid `toolCallId` pairing. | **960 KB → 619 KB** (**35.5% cut**, 201 results pruned) in **1.48 s** offline | [docs/harnesses.md](docs/harnesses.md) |
 | **200k Verbatim Anchors & Loop Guard** | O(1) tail monitor writes `jev-anchors.md` for in-place `/compact`; blocks 3rd identical failing command. | **~2.4 ms** per turn; never ends your session | [docs/verbatim-anchors.md](docs/verbatim-anchors.md) |
 
 ---
@@ -119,6 +119,7 @@ Optional config (`~/.gemini/config/tokencrunch.json` or per-repo `.tokencrunch.j
   "scorerMode": "local",
   "baseUrl": "https://api.typesafe.ai/v1/systemone",
   "compactAtTokens": 200000,
+  "distillBypassSandbox": true,
   "cmdDistillMinBytes": 4096,
   "readNarrowMinLines": 300,
   "enableLoopGuard": true,

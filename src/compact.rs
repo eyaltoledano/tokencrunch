@@ -1248,27 +1248,46 @@ mod tests {
             }),
             json!({
                 "role": "assistant",
-                "content": [{"type": "toolCall", "id": "tc2", "name": "read", "arguments": {"path": "src/old.rs"}}]
+                "content": [{
+                    "type": "toolCall",
+                    "id": "tc_edit",
+                    "name": "edit",
+                    "arguments": {"path": "src/old.rs", "oldText": "line\n".repeat(120), "newText": "new\n".repeat(140)}
+                }]
             }),
             json!({
                 "role": "toolResult",
-                "toolCallId": "tc2",
-                "toolName": "read",
+                "toolCallId": "tc_edit",
+                "toolName": "edit",
                 "isError": false,
-                "content": [{"type": "text", "text": "y".repeat(400)}]
+                "content": [{"type": "text", "text": "ok"}]
             }),
+            // 4 PNG vision results -> oldest 1 should be aged out, latest 3 kept
+            json!({"role": "toolResult", "toolCallId": "img1", "toolName": "read", "content": [{"type": "image", "data": "AAAA"}]}),
+            json!({"role": "toolResult", "toolCallId": "img2", "toolName": "read", "content": [{"type": "image", "data": "BBBB"}]}),
+            json!({"role": "toolResult", "toolCallId": "img3", "toolName": "read", "content": [{"type": "image", "data": "CCCC"}]}),
+            json!({"role": "toolResult", "toolCallId": "img4", "toolName": "read", "content": [{"type": "image", "data": "DDDD"}]}),
             json!({"role": "assistant", "content": [{"type": "text", "text": "ok"}]}),
             json!({"role": "user", "content": "check solver"}),
         ];
         let res = prune_pi_context(&mut raw_msgs, None, ScorerMode::Local, 2, 250).unwrap();
         assert!(res.pruned_results >= 1, "superseded read should be pruned");
+        assert_eq!(res.collapsed_edits, 1, "old succeeded edit args should collapse");
+        assert_eq!(res.pruned_images, 1, "4th oldest PNG should be aged out");
         assert!(res.chars_after < res.chars_before);
         // toolCallId pairing must remain intact
         assert_eq!(raw_msgs[2]["toolCallId"], "tc1");
         assert!(raw_msgs[2]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("[pruned by tokencrunch"));
+            .contains("tokencrunch"));
+        assert!(raw_msgs[3]["content"][0]["arguments"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("applied edit to src/old.rs"));
+        assert_eq!(raw_msgs[5]["content"][0]["type"], "text");
+        assert_eq!(raw_msgs[6]["content"][0]["type"], "image");
+        assert_eq!(raw_msgs[8]["content"][0]["type"], "image");
     }
 }
 
@@ -1276,6 +1295,8 @@ mod tests {
 pub struct PruneContextResult {
     pub pruned: bool,
     pub pruned_results: usize,
+    pub collapsed_edits: usize,
+    pub pruned_images: usize,
     pub chars_before: usize,
     pub chars_after: usize,
     pub elapsed_ms: u64,
@@ -1399,35 +1420,199 @@ pub fn prune_pi_context(
         }
     }
 
+    // Track latest message touching each file path (for instant superseded-read collapse)
+    // and whether each toolCallId succeeded (for collapsing old bulky edit/write payloads).
+    let mut latest_path_msg: HashMap<String, usize> = HashMap::new();
+    let mut read_path_by_id: HashMap<String, (usize, String)> = HashMap::new();
+    let mut result_is_error: HashMap<String, bool> = HashMap::new();
+    for (idx, v) in raw_messages.iter().enumerate() {
+        let role_str = v.get("role").and_then(|x| x.as_str()).unwrap_or("");
+        if role_str == "assistant" {
+            if let Some(arr) = v.get("content").and_then(|c| c.as_array()) {
+                for b in arr {
+                    let bt = b.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                    if bt != "toolCall" && bt != "tool_use" {
+                        continue;
+                    }
+                    let id = b.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                    let name = b.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                    let args = b.get("arguments").or_else(|| b.get("input"));
+                    if let Some(p) = args.and_then(extract_arg_path) {
+                        let e = latest_path_msg.entry(p.clone()).or_insert(0);
+                        *e = (*e).max(idx);
+                        if matches!(name, "read" | "Read" | "read_file" | "view_file") && !id.is_empty() {
+                            read_path_by_id.insert(id.to_string(), (idx, p));
+                        }
+                    }
+                }
+            }
+        } else if role_str == "toolResult" {
+            let tid = v
+                .get("toolCallId")
+                .or_else(|| v.get("tool_use_id"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            let is_err = v.get("isError").and_then(|x| x.as_bool()).unwrap_or(false);
+            if !tid.is_empty() {
+                result_is_error.insert(tid.to_string(), is_err);
+            }
+        }
+    }
+
     let mut pruned_results = 0usize;
+    let mut collapsed_edits = 0usize;
+    let mut pruned_images = 0usize;
     let keep_tail_from = raw_messages.len().saturating_sub(keep_recent_messages);
+
+    // 1. Prune scored-out or superseded toolResult bodies + collapse old succeeded edit/write args
     for (idx, v) in raw_messages.iter_mut().enumerate() {
         if idx >= keep_tail_from {
             break;
         }
-        if v.get("role").and_then(|x| x.as_str()) != Some("toolResult") {
-            continue;
+        let role_str = v.get("role").and_then(|x| x.as_str()).unwrap_or("");
+        if role_str == "toolResult" {
+            let tid = v
+                .get("toolCallId")
+                .or_else(|| v.get("tool_use_id"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let superseded_path = read_path_by_id.get(&tid).and_then(|(call_idx, p)| {
+                latest_path_msg
+                    .get(p)
+                    .filter(|&&last| last > *call_idx)
+                    .map(|_| p.clone())
+            });
+            let dropped_tool = drop_ids.get(&tid).cloned();
+            if superseded_path.is_none() && dropped_tool.is_none() {
+                continue;
+            }
+            let cur_text = extract_pi_text(v.get("content"));
+            if cur_text.len() < min_result_chars
+                || cur_text.starts_with("[pruned by tokencrunch")
+                || cur_text.starts_with("[superseded by")
+            {
+                continue;
+            }
+            let stub = if let Some(p) = superseded_path {
+                format!(
+                    "[superseded by later read/edit of {p} · {} chars pruned by tokencrunch]",
+                    cur_text.len()
+                )
+            } else {
+                let tool_name = dropped_tool.unwrap_or_else(|| "tool".to_string());
+                format!(
+                    "[pruned by tokencrunch · {tool_name} ({} chars) · older irrelevant output dropped]",
+                    cur_text.len()
+                )
+            };
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("content".to_string(), json!([{"type": "text", "text": stub}]));
+                pruned_results += 1;
+            }
+        } else if role_str == "assistant" {
+            if let Some(arr) = v.get_mut("content").and_then(|c| c.as_array_mut()) {
+                for b in arr {
+                    let bt = b.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                    if bt != "toolCall" && bt != "tool_use" {
+                        continue;
+                    }
+                    let id = b.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let name = b.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    if !matches!(
+                        name.as_str(),
+                        "edit" | "Edit" | "edit_file" | "write" | "Write" | "write_file"
+                    ) {
+                        continue;
+                    }
+                    // Only collapse edits that succeeded (never hide a failed edit!)
+                    if *result_is_error.get(&id).unwrap_or(&false) {
+                        continue;
+                    }
+                    let arg_key = if b.get("arguments").is_some() {
+                        "arguments"
+                    } else {
+                        "input"
+                    };
+                    let Some(arg_val) = b.get(arg_key) else {
+                        continue;
+                    };
+                    let raw_len = serde_json::to_string(arg_val).map(|s| s.len()).unwrap_or(0);
+                    if raw_len < 600 || arg_val.get("summary").is_some() {
+                        continue;
+                    }
+                    let path = extract_arg_path(arg_val).unwrap_or_else(|| "<file>".to_string());
+                    let summary = if matches!(name.as_str(), "edit" | "Edit" | "edit_file") {
+                        let old_l = arg_val
+                            .get("oldText")
+                            .or_else(|| arg_val.get("Target"))
+                            .or_else(|| arg_val.get("old_string"))
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.lines().count())
+                            .unwrap_or(0);
+                        let new_l = arg_val
+                            .get("newText")
+                            .or_else(|| arg_val.get("Replacement"))
+                            .or_else(|| arg_val.get("new_string"))
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.lines().count())
+                            .unwrap_or(0);
+                        format!(
+                            "[applied edit to {path} (-{old_l}/+{new_l} lines, {raw_len}B collapsed by tokencrunch)]"
+                        )
+                    } else {
+                        let lines = arg_val
+                            .get("content")
+                            .or_else(|| arg_val.get("Content"))
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.lines().count())
+                            .unwrap_or(0);
+                        format!(
+                            "[wrote {path} ({lines} lines, {raw_len}B collapsed by tokencrunch)]"
+                        )
+                    };
+                    if let Some(obj) = b.as_object_mut() {
+                        obj.insert(
+                            arg_key.to_string(),
+                            json!({"path": path, "summary": summary}),
+                        );
+                        collapsed_edits += 1;
+                    }
+                }
+            }
         }
-        let tid = v
-            .get("toolCallId")
-            .or_else(|| v.get("tool_use_id"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
-        let Some(tool_name) = drop_ids.get(&tid) else {
-            continue;
-        };
-        let cur_text = extract_pi_text(v.get("content"));
-        if cur_text.len() < min_result_chars || cur_text.starts_with("[pruned by tokencrunch") {
-            continue;
+    }
+
+    // 2. Age out older vision image blocks across the full conversation, keeping latest 3 live
+    const MAX_LIVE_IMAGES: usize = 3;
+    let mut image_coords: Vec<(usize, usize)> = Vec::new();
+    for (mi, v) in raw_messages.iter().enumerate() {
+        if let Some(arr) = v.get("content").and_then(|c| c.as_array()) {
+            for (bi, b) in arr.iter().enumerate() {
+                if matches!(
+                    b.get("type").and_then(|x| x.as_str()),
+                    Some("image" | "image_url")
+                ) {
+                    image_coords.push((mi, bi));
+                }
+            }
         }
-        let stub = format!(
-            "[pruned by tokencrunch · {tool_name} ({} chars) · older irrelevant output dropped]",
-            cur_text.len()
-        );
-        if let Some(obj) = v.as_object_mut() {
-            obj.insert("content".to_string(), json!([{"type": "text", "text": stub}]));
-            pruned_results += 1;
+    }
+    if image_coords.len() > MAX_LIVE_IMAGES {
+        let drop_count = image_coords.len() - MAX_LIVE_IMAGES;
+        for (mi, bi) in image_coords.into_iter().take(drop_count) {
+            if let Some(arr) = raw_messages[mi]
+                .get_mut("content")
+                .and_then(|c| c.as_array_mut())
+            {
+                if let Some(slot) = arr.get_mut(bi) {
+                    *slot = json!({
+                        "type": "text",
+                        "text": "[older image pruned by tokencrunch — re-read file if needed]"
+                    });
+                    pruned_images += 1;
+                }
+            }
         }
     }
 
@@ -1437,12 +1622,26 @@ pub fn prune_pi_context(
         .sum();
 
     Ok(PruneContextResult {
-        pruned: pruned_results > 0,
+        pruned: pruned_results > 0 || collapsed_edits > 0 || pruned_images > 0,
         pruned_results,
+        collapsed_edits,
+        pruned_images,
         chars_before,
         chars_after,
         elapsed_ms: t0.elapsed().as_millis() as u64,
     })
+}
+
+fn extract_arg_path(v: &Value) -> Option<String> {
+    for k in ["path", "Path", "file_path", "TargetFile"] {
+        if let Some(s) = v.get(k).and_then(|x| x.as_str()) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn extract_pi_text(content: Option<&Value>) -> String {

@@ -1,6 +1,6 @@
 [package]
 name = "tokencrunch"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "Fast Rust context optimizer, Code Mode MCP, offline Ettin-17M ONNX reranker, and verbatim compactor for AI coding agents"
 license = "MIT"

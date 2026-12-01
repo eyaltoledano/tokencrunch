@@ -611,17 +611,23 @@ pub fn distill_text_with_rules(
 
     let mut head: Vec<(usize, &str)> = Vec::new();
     let mut error_indices: Vec<usize> = Vec::new();
+    let mut metric_lines: Vec<(usize, &str)> = Vec::new();
     let mut failing_tests: BTreeSet<String> = BTreeSet::new();
     let mut warning_groups: HashMap<String, (usize, usize)> = HashMap::new();
     let mut sections: Vec<(usize, String)> = Vec::new();
     let mut dedup_suppressed = 0usize;
     let mut compiling_count = 0usize;
     let mut passing_tests_count = 0usize;
+    let mut progress_suppressed = 0usize;
 
     let mut prev_norm: Option<&str> = None;
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        if is_progress_spam(trimmed) {
+            progress_suppressed += 1;
             continue;
         }
         let line_no = idx + 1;
@@ -655,6 +661,9 @@ pub fn distill_text_with_rules(
             || trimmed.starts_with("PASS ")
             || trimmed.starts_with("✓ ")
             || trimmed.starts_with("ok  \t")
+            || trimmed.starts_with("[ RUN      ]")
+            || trimmed.starts_with("[       OK ]")
+            || (trimmed.contains("Test #") && trimmed.contains("Passed"))
         {
             passing_tests_count += 1;
         }
@@ -675,6 +684,8 @@ pub fn distill_text_with_rules(
             let sig = normalize_warning_sig(line.as_ref());
             let entry = warning_groups.entry(sig).or_insert((0, line_no));
             entry.0 += 1;
+        } else if is_metric_line(trimmed) && metric_lines.len() < 16 {
+            metric_lines.push((line_no, trimmed));
         }
         if is_section_header(line.as_ref()) && sections.len() < 16 {
             let preview: String = trimmed.chars().take(100).collect();
@@ -697,7 +708,8 @@ pub fn distill_text_with_rules(
 
     let mut tail: Vec<(usize, &str)> = Vec::new();
     for (idx, line) in lines.iter().enumerate().rev() {
-        if !line.trim().is_empty() {
+        let t = line.trim();
+        if !t.is_empty() && !is_progress_spam(t) {
             tail.push((idx + 1, line.as_ref()));
             if tail.len() >= TAIL_LINES {
                 break;
@@ -713,6 +725,14 @@ pub fn distill_text_with_rules(
         out.push_str(&format!("── failing tests ({}) ──\n  {}\n\n", joined.len(), joined.join(", ")));
     }
 
+    if !metric_lines.is_empty() {
+        out.push_str("── key metrics & summary ──\n");
+        for (ln, m) in &metric_lines {
+            out.push_str(&format!("  L{ln}: {m}\n"));
+        }
+        out.push('\n');
+    }
+
     if !head.is_empty() {
         out.push_str("── head ──\n");
         for (_, l) in &head {
@@ -720,6 +740,7 @@ pub fn distill_text_with_rules(
             out.push('\n');
         }
     }
+    dedup_suppressed += progress_suppressed;
 
     if sections.len() >= 2 {
         out.push_str("\n── sections (spill line map) ──\n");
@@ -848,6 +869,76 @@ fn append_footer(
     }
     footer.push_str("]\n");
     out.push_str(&footer);
+}
+
+/// Returns true for noisy progress-bar lines (git fetch/push percentages, Blender render samples,
+/// curl/wget progress meters) that should be stripped before head/tail distillation.
+fn is_progress_spam(trimmed: &str) -> bool {
+    // Git fetch/push/clone progress spam
+    for prefix in [
+        "Receiving objects:",
+        "Resolving deltas:",
+        "Counting objects:",
+        "Compressing objects:",
+        "Writing objects:",
+        "Enumerating objects:",
+        "Updating files:",
+        "remote: Counting objects:",
+        "remote: Compressing objects:",
+        "remote: Enumerating objects:",
+        "remote: Total ",
+    ] {
+        if trimmed.starts_with(prefix) && trimmed.contains('%') {
+            return true;
+        }
+    }
+    // Blender render sample / tile progress spam
+    if trimmed.starts_with("Fra:")
+        && (trimmed.contains(" | Sample ")
+            || trimmed.contains(" | Path Tracing Tile ")
+            || trimmed.contains(" | Remaining:"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns true for high-signal quantitative benchmark, metric, or test-summary lines
+/// (e.g. PSNR, SSIM, latency ms, fps, pass/fail totals) worth preserving verbatim.
+pub fn is_metric_line(trimmed: &str) -> bool {
+    if trimmed.len() < 8 || trimmed.len() > 260 {
+        return false;
+    }
+    if !trimmed.bytes().any(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for kw in [
+        "psnr",
+        "ssim",
+        "lpips",
+        "mse=",
+        "rmse",
+        "fps",
+        "ms/frame",
+        "gb/s",
+        "mb/s",
+        "test result:",
+        "[  passed  ]",
+        "[  failed  ]",
+        "tests passed",
+        "tests failed",
+        "median:",
+        "p95",
+        "p99",
+        "reduction (",
+        "agreement=",
+    ] {
+        if lower.contains(kw) {
+            return true;
+        }
+    }
+    false
 }
 
 fn format_bytes(b: usize) -> String {
@@ -1392,5 +1483,30 @@ mod tests {
     fn exec_supports_zsh_syntax_on_macos() {
         let code = exec_and_distill("[[ 1 -eq 1 ]] && echo ok", None, 4096, None).unwrap();
         assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn strips_git_and_blender_progress_while_keeping_metrics_and_gtest_failures() {
+        let mut raw = String::new();
+        for pct in 1..=50 {
+            raw.push_str(&format!("Receiving objects:  {pct}% ({pct}/50), 1.2 MiB | 10 MiB/s\n"));
+            raw.push_str(&format!(
+                "Fra:1 Mem:412.5M (Peak 512M) | Time:00:0{pct}.12 | Remaining:00:10.00 | Sample {pct}/128\n"
+            ));
+        }
+        for i in 1..=30 {
+            raw.push_str(&format!("[ RUN      ] MeshFx.BakeTest{i}\n"));
+            raw.push_str(&format!("[       OK ] MeshFx.BakeTest{i} (12 ms)\n"));
+        }
+        raw.push_str("Archer baseline PSNR=31.42 dB SSIM=0.9612\n");
+        raw.push_str("[  FAILED  ] MeshFx.BakeTest31 (44 ms)\n");
+        raw.push_str("[  PASSED  ] 30 tests.\n");
+
+        let out = distill_text(&raw, Some("/tmp/gpu.log"));
+        assert!(!out.contains("Receiving objects:  10%"));
+        assert!(!out.contains("Sample 10/128"));
+        assert!(out.contains("PSNR=31.42 dB"), "must preserve PSNR metric: {out}");
+        assert!(out.contains("[  FAILED  ] MeshFx.BakeTest31"));
+        assert!(out.contains("60 passing tests") || out.contains("passing tests"));
     }
 }

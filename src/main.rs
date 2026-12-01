@@ -1203,6 +1203,8 @@ fn run_prune_context(args: &[String]) -> ExitCode {
             let out = serde_json::json!({
                 "pruned": rep.pruned,
                 "pruned_results": rep.pruned_results,
+                "collapsed_edits": rep.collapsed_edits,
+                "pruned_images": rep.pruned_images,
                 "chars_before": rep.chars_before,
                 "chars_after": rep.chars_after,
                 "elapsed_ms": rep.elapsed_ms,

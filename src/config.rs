@@ -21,6 +21,7 @@ pub struct Config {
     pub compact_at_tokens: usize,
     pub renotify_step_tokens: usize,
     pub enable_cmd_distill: bool,
+    pub distill_bypass_sandbox: bool,
     pub cmd_distill_min_bytes: usize,
     pub enable_read_narrow: bool,
     pub read_narrow_min_lines: usize,
@@ -63,6 +64,7 @@ impl Default for Config {
             compact_at_tokens: 200_000,
             renotify_step_tokens: 50_000,
             enable_cmd_distill: true,
+            distill_bypass_sandbox: true,
             cmd_distill_min_bytes: 4096,
             enable_read_narrow: true,
             read_narrow_min_lines: 300,
@@ -127,6 +129,12 @@ impl Config {
         }
         if let Some(v) = env_bool2("TOKENCRUNCH_CMD_DISTILL", "AGY_JEV_CMD_DISTILL") {
             cfg.enable_cmd_distill = v;
+        }
+        if let Some(v) = env_bool2(
+            "TOKENCRUNCH_DISTILL_BYPASS_SANDBOX",
+            "AGY_JEV_DISTILL_BYPASS_SANDBOX",
+        ) {
+            cfg.distill_bypass_sandbox = v;
         }
         if let Some(v) = env_usize2("TOKENCRUNCH_CMD_MIN_BYTES", "AGY_JEV_CMD_MIN_BYTES") {
             cfg.cmd_distill_min_bytes = v;

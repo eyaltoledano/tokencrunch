@@ -173,6 +173,89 @@ pub fn exec_and_distill(
     Ok(exit_code)
 }
 
+/// Reads raw output from `stdin`, spills verbatim to `spill_path` if `>= min_bytes`,
+/// and writes the distilled view (or raw input if small / <25% savings) to `stdout`.
+/// Ideal for Pi's `tool_result` hook and shell pipelines.
+pub fn distill_stdin(
+    spill_path: Option<&Path>,
+    min_bytes: usize,
+    conversation_id: Option<&str>,
+) -> Result<(), String> {
+    let mut raw = Vec::new();
+    std::io::stdin()
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("failed reading stdin: {e}"))?;
+
+    if raw.len() < min_bytes {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(&raw);
+        let _ = out.flush();
+        return Ok(());
+    }
+
+    let spilled_to = if let Some(path) = spill_path {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if fs::write(path, &raw).is_ok() {
+            Some(path.display().to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if raw[..raw.len().min(4096)].contains(&0) {
+        let note = match spilled_to {
+            Some(ref p) => format!(
+                "[agy-jev-compact: binary output ({}) spilled verbatim to {p}]\n",
+                format_bytes(raw.len())
+            ),
+            None => format!(
+                "[agy-jev-compact: binary output ({}) suppressed]\n",
+                format_bytes(raw.len())
+            ),
+        };
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(note.as_bytes());
+        let _ = out.flush();
+        return Ok(());
+    }
+
+    let raw_text = String::from_utf8_lossy(&raw);
+    let cfg = crate::config::Config::load(None);
+    let distilled = distill_text_with_rules(
+        &raw_text,
+        spilled_to.as_deref(),
+        None,
+        &cfg.extra_error_patterns,
+        &cfg.extra_noise_patterns,
+    );
+
+    if distilled.len() * 4 >= raw.len() * 3 {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(&raw);
+        let _ = out.flush();
+    } else {
+        if let Some(cid) = conversation_id {
+            record(
+                cid,
+                &MetricEvent::CmdDistill {
+                    ts: now_unix(),
+                    raw_bytes: raw.len(),
+                    out_bytes: distilled.len(),
+                    est_tokens_saved: raw.len().saturating_sub(distilled.len()) / 4,
+                },
+            );
+        }
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(distilled.as_bytes());
+        let _ = out.flush();
+    }
+    Ok(())
+}
+
 /// Zero-allocation fast path when a line contains neither ESC (`0x1b`) nor `\r`.
 pub fn strip_ansi_and_cr(line: &str) -> Cow<'_, str> {
     let raw_bytes = line.as_bytes();

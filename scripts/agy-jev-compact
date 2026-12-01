@@ -79,8 +79,11 @@ fi
 
 if [ -f "${PLUGIN_DIR}/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
   if (cd "$PLUGIN_DIR" && cargo build --release --quiet 2>/dev/null); then
-    cp "$LOCAL_BIN" "$CACHED_BIN" 2>/dev/null || true
-    chmod 0755 "$CACHED_BIN" 2>/dev/null || true
+    TMP_BIN="${CACHED_BIN}.tmp.$$"
+    if cp "$LOCAL_BIN" "$TMP_BIN" 2>/dev/null; then
+      chmod 0755 "$TMP_BIN" 2>/dev/null || true
+      mv -f "$TMP_BIN" "$CACHED_BIN" 2>/dev/null || rm -f "$TMP_BIN"
+    fi
     exec "$LOCAL_BIN" "$@"
   fi
 fi

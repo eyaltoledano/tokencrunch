@@ -1,0 +1,8 @@
+# Add to ~/.codex/config.toml (or run `codex mcp add jev-compact -- agy-jev-compact mcp`)
+
+[features]
+hooks = true
+
+[mcp_servers.jev-compact]
+command = "agy-jev-compact"
+args = ["mcp"]

@@ -144,8 +144,15 @@ pub fn run_claude_hook() {
 
 fn handle_claude_pre_tool_use(payload: &ClaudeHookInput, config: &Config) -> Value {
     match payload.tool_name.as_str() {
-        "Bash" => {
-            let Some(cmd) = payload.tool_input.get("command").and_then(|v| v.as_str()) else {
+        "Bash" | "shell" | "exec_command" => {
+            let cmd_key = if payload.tool_input.get("command").is_some() {
+                "command"
+            } else if payload.tool_input.get("cmd").is_some() {
+                "cmd"
+            } else {
+                return json!({});
+            };
+            let Some(cmd) = payload.tool_input.get(cmd_key).and_then(|v| v.as_str()) else {
                 return json!({});
             };
             // Loop guard check
@@ -198,7 +205,7 @@ fn handle_claude_pre_tool_use(payload: &ClaudeHookInput, config: &Config) -> Val
                     shell_quote(&payload.session_id),
                     shell_quote(cmd)
                 );
-                obj.insert("command".to_string(), Value::String(wrapped));
+                obj.insert(cmd_key.to_string(), Value::String(wrapped));
             }
             json!({
                 "hookSpecificOutput": {
@@ -310,15 +317,20 @@ fn handle_claude_post_tool_use(payload: &ClaudeHookInput, config: &Config) -> Va
     let sf = state_path(&payload.session_id);
     let mut st = load_state(&sf);
     match payload.tool_name.as_str() {
-        "Edit" | "Write" => {
+        "Edit" | "Write" | "apply_patch" => {
             if st.consecutive_failures > 0 || !st.last_failed_cmd.is_empty() {
                 st.last_failed_cmd.clear();
                 st.consecutive_failures = 0;
                 save_state(&sf, &st);
             }
         }
-        "Bash" => {
-            if let Some(cmd) = payload.tool_input.get("command").and_then(|v| v.as_str()) {
+        "Bash" | "shell" | "exec_command" => {
+            let cmd_opt = payload
+                .tool_input
+                .get("command")
+                .or_else(|| payload.tool_input.get("cmd"))
+                .and_then(|v| v.as_str());
+            if let Some(cmd) = cmd_opt {
                 let norm = normalize_command_for_loop(cmd);
                 let is_err = payload
                     .tool_response

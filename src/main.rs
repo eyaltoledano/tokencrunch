@@ -18,7 +18,7 @@ use std::process::{Command, ExitCode};
 use crate::anchors::write_anchors_artifact;
 use crate::compact::{compact, CompactOptions};
 use crate::config::Config;
-use crate::distill::{exec_and_distill, find_in_log_with_jev};
+use crate::distill::{distill_stdin, exec_and_distill, find_in_log_with_jev};
 use crate::jev::JevClient;
 use crate::transcript::{
     parse_any_transcript, read_latest_usage, resolve_transcript_path, TranscriptFormat,
@@ -38,7 +38,7 @@ fn main() -> ExitCode {
             hooks::run_hook();
             ExitCode::SUCCESS
         }
-        "claude-hook" => {
+        "claude-hook" | "codex-hook" => {
             hooks::run_claude_hook();
             ExitCode::SUCCESS
         }
@@ -47,7 +47,9 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "exec" => run_exec(&args[1..]),
+        "distill" => run_distill(&args[1..]),
         "find" => run_find(&args[1..]),
+        "query" => run_query(&args[1..]),
         "compact" => run_compact(&args[1..]),
         "status" => run_status(&args[1..]),
         "stats" => run_stats(&args[1..]),
@@ -130,6 +132,125 @@ fn run_exec(args: &[String]) -> ExitCode {
             eprintln!("agy-jev-compact exec error: {e}");
             ExitCode::from(1)
         }
+    }
+}
+
+fn run_distill(args: &[String]) -> ExitCode {
+    let mut spill: Option<PathBuf> = None;
+    let mut min_bytes: usize = 4096;
+    let mut conv_id: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--spill" if i + 1 < args.len() => {
+                spill = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--min-bytes" if i + 1 < args.len() => {
+                if let Ok(n) = args[i + 1].parse::<usize>() {
+                    min_bytes = n;
+                }
+                i += 2;
+            }
+            "--conv" if i + 1 < args.len() => {
+                conv_id = Some(args[i + 1].clone());
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    match distill_stdin(spill.as_deref(), min_bytes, conv_id.as_deref()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("agy-jev-compact distill error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_query(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        eprintln!("usage: agy-jev-compact query <question> [--dir <path>] [--ext rs,ts] [--top N] [--no-jev] [files...]");
+        return ExitCode::from(2);
+    }
+    let question = &args[0];
+    let mut dir: Option<String> = None;
+    let mut ext: Option<String> = None;
+    let mut top_k = 5usize;
+    let mut use_jev = true;
+    let mut paths: Vec<String> = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" if i + 1 < args.len() => {
+                dir = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--ext" if i + 1 < args.len() => {
+                ext = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--top" if i + 1 < args.len() => {
+                if let Ok(n) = args[i + 1].parse::<usize>() {
+                    top_k = n.max(1);
+                }
+                i += 2;
+            }
+            "--no-jev" => {
+                use_jev = false;
+                i += 1;
+            }
+            other => {
+                paths.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    if dir.is_none() && paths.is_empty() {
+        dir = Some(".".to_string());
+    }
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "jev_query",
+            "arguments": {
+                "question": question,
+                "dir": dir,
+                "ext": ext,
+                "paths": paths,
+                "top_k": top_k,
+                "use_jev": use_jev
+            }
+        }
+    });
+    match mcp::handle_jsonrpc(&req) {
+        Some(resp) => {
+            if let Some(txt) = resp
+                .get("result")
+                .and_then(|r| r.get("content"))
+                .and_then(|c| c.get(0))
+                .and_then(|b| b.get("text"))
+                .and_then(|t| t.as_str())
+            {
+                print!("{txt}");
+                if resp
+                    .get("result")
+                    .and_then(|r| r.get("isError"))
+                    .and_then(|e| e.as_bool())
+                    .unwrap_or(false)
+                {
+                    ExitCode::from(1)
+                } else {
+                    ExitCode::SUCCESS
+                }
+            } else {
+                eprintln!("query failed");
+                ExitCode::from(1)
+            }
+        }
+        None => ExitCode::from(1),
     }
 }
 
@@ -605,16 +726,18 @@ fn print_help() {
          \n\
          USAGE:\n\
            agy-jev-compact hook                                      Run as Antigravity lifecycle hook (stdin JSON)\n\
-           agy-jev-compact claude-hook                               Run as Claude Code Pre/PostToolUse hook\n\
+           agy-jev-compact claude-hook | codex-hook                  Run as Claude Code or Codex Pre/PostToolUse hook\n\
            agy-jev-compact mcp                                       Start stdio Code-Mode MCP server (jev_query, code_exec)\n\
            agy-jev-compact exec [--spill <path>] [--min-bytes N] -- <cmd>\n\
                                                                      Run command and distill bulky output\n\
+           agy-jev-compact distill [--spill <path>] [--min-bytes N]  Distill stdin stream (for Pi tool_result / pipes)\n\
            agy-jev-compact find <log-path> <query> [--top N] [--jev] BM25 (+ optional Jev rerank) log search\n\
+           agy-jev-compact query <question> [--dir P] [--ext ...]    Code-Mode multi-file BM25 + Jev search\n\
            agy-jev-compact compact <path|conv-id> [--anchors-out P] [--json]\n\
                                                                      Score transcript with Jev & emit verbatim anchors\n\
            agy-jev-compact status <path|conv-id>                     O(1) token usage & tool-bloat report\n\
            agy-jev-compact stats [conv-id] [--json]                  Cumulative token savings report\n\
-           agy-jev-compact xray <path|conv-id> [--top N] [--format]  Rank heaviest tool calls eating context\n\
+           agy-jev-compact xray <path|conv-id> [--top N] [--format]  Rank heaviest tool calls (agy/claude/codex/pi)\n\
            agy-jev-compact enable|disable [conv-id]                  Toggle hooks for a single conversation\n\
            agy-jev-compact init [--api-key KEY] [--no-install]       Interactive setup & plugin install wizard\n\
            agy-jev-compact doctor                                    Verify binary, shell, key discovery, and config\n"

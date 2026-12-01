@@ -208,6 +208,7 @@ pub enum TranscriptFormat {
     Agy,
     Claude,
     Codex,
+    Pi,
 }
 
 impl TranscriptFormat {
@@ -216,12 +217,13 @@ impl TranscriptFormat {
             "agy" | "antigravity" => Self::Agy,
             "claude" | "claude-code" => Self::Claude,
             "codex" => Self::Codex,
+            "pi" => Self::Pi,
             _ => Self::Auto,
         }
     }
 }
 
-/// Auto-detects Antigravity, Claude Code, or Codex JSONL format from the first few records
+/// Auto-detects Antigravity, Claude Code, Codex, or Pi JSONL format from the first few records
 /// and parses into our unified `Message` representation.
 pub fn parse_any_transcript(
     path: &Path,
@@ -236,6 +238,7 @@ pub fn parse_any_transcript(
     let msgs = match detected {
         TranscriptFormat::Claude => parse_claude_transcript(&target)?,
         TranscriptFormat::Codex => parse_codex_transcript(&target)?,
+        TranscriptFormat::Pi => parse_pi_transcript(&target)?,
         TranscriptFormat::Agy | TranscriptFormat::Auto => {
             parse_agy_transcript(&target, conversation_id)?
         }
@@ -252,30 +255,156 @@ fn detect_format(path: &Path) -> TranscriptFormat {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        let t = v.get("type").and_then(|x| x.as_str());
         if v.get("step_index").is_some()
-            && matches!(
-                v.get("type").and_then(|t| t.as_str()),
-                Some("USER_INPUT" | "PLANNER_RESPONSE" | "GENERIC")
-            )
+            && matches!(t, Some("USER_INPUT" | "PLANNER_RESPONSE" | "GENERIC"))
         {
             return TranscriptFormat::Agy;
         }
+        if t == Some("session") && v.get("version").is_some() {
+            return TranscriptFormat::Pi;
+        }
+        if t == Some("message") && v.get("message").is_some() {
+            return TranscriptFormat::Pi;
+        }
         if matches!(
-            v.get("type").and_then(|t| t.as_str()),
+            t,
             Some("response_item" | "function_call" | "function_call_output")
         ) {
             return TranscriptFormat::Codex;
         }
-        if v.get("message").is_some()
-            && matches!(
-                v.get("type").and_then(|t| t.as_str()),
-                Some("user" | "assistant")
-            )
-        {
+        if v.get("message").is_some() && matches!(t, Some("user" | "assistant")) {
             return TranscriptFormat::Claude;
         }
     }
     TranscriptFormat::Agy
+}
+
+fn parse_pi_transcript(path: &Path) -> Result<Vec<Message>, String> {
+    let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let reader = BufReader::new(file);
+    let mut messages = Vec::new();
+
+    for (line_idx, line) in reader.lines().enumerate() {
+        let Ok(raw) = line else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if v.get("type").and_then(|t| t.as_str()) != Some("message") {
+            continue;
+        }
+        let Some(msg) = v.get("message") else {
+            continue;
+        };
+        let role_str = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
+        match role_str {
+            "user" | "assistant" => {
+                let role = if role_str == "assistant" {
+                    Role::Assistant
+                } else {
+                    Role::User
+                };
+                let mut text_parts: Vec<String> = Vec::new();
+                let mut tool_uses: Vec<ToolUse> = Vec::new();
+                match msg.get("content") {
+                    Some(Value::String(s)) => text_parts.push(s.clone()),
+                    Some(Value::Array(blocks)) => {
+                        for b in blocks {
+                            match b.get("type").and_then(|t| t.as_str()) {
+                                Some("text") => {
+                                    if let Some(t) = b.get("text").and_then(|x| x.as_str()) {
+                                        text_parts.push(t.to_string());
+                                    }
+                                }
+                                Some("toolCall") => {
+                                    let id = b
+                                        .get("id")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let name = b
+                                        .get("name")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("tool")
+                                        .to_string();
+                                    let input = b
+                                        .get("arguments")
+                                        .cloned()
+                                        .unwrap_or(Value::Null);
+                                    if !id.is_empty() {
+                                        tool_uses.push(ToolUse {
+                                            tool_use_id: id,
+                                            tool: name,
+                                            input,
+                                            text: None,
+                                            is_error: false,
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let text = text_parts.join("\n");
+                if !text.trim().is_empty() || !tool_uses.is_empty() {
+                    messages.push(Message {
+                        role,
+                        text,
+                        tool_uses,
+                        tool_results: Vec::new(),
+                        step_index: Some(line_idx),
+                    });
+                }
+            }
+            "toolResult" => {
+                let id = msg
+                    .get("toolCallId")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let is_error = msg
+                    .get("isError")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                let text = match msg.get("content") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Array(arr)) => arr
+                        .iter()
+                        .filter_map(|x| x.get("text").and_then(|t| t.as_str()))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => String::new(),
+                };
+                if !id.is_empty() {
+                    let tr = ToolResult {
+                        tool_use_id: id,
+                        text,
+                        is_error,
+                    };
+                    if let Some(last) = messages.last_mut() {
+                        if last.role == Role::User
+                            && last.text.is_empty()
+                            && !last.tool_results.is_empty()
+                        {
+                            last.tool_results.push(tr);
+                            continue;
+                        }
+                    }
+                    messages.push(Message {
+                        role: Role::User,
+                        text: String::new(),
+                        tool_uses: Vec::new(),
+                        tool_results: vec![tr],
+                        step_index: Some(line_idx),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(messages)
 }
 
 fn parse_claude_transcript(path: &Path) -> Result<Vec<Message>, String> {
@@ -765,6 +894,23 @@ mod tests {
         assert_eq!(xm.len(), 3);
         assert_eq!(xm[1].tool_uses[0].tool, "shell");
         assert!(!xm[2].tool_results[0].is_error);
+
+        let pi = dir.join("pi.jsonl");
+        fs::write(
+            &pi,
+            concat!(
+                r#"{"type":"session","version":3,"id":"p1"}"#, "\n",
+                r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"Check tests"}]}}"#, "\n",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"tc1","name":"bash","arguments":{"command":"cargo test"}}]}}"#, "\n",
+                r#"{"type":"message","message":{"role":"toolResult","toolCallId":"tc1","toolName":"bash","content":[{"type":"text","text":"ok"}],"isError":false}}"#, "\n"
+            ),
+        )
+        .unwrap();
+        let (pm, pf) = parse_any_transcript(&pi, TranscriptFormat::Auto, None).unwrap();
+        assert_eq!(pf, TranscriptFormat::Pi);
+        assert_eq!(pm.len(), 3);
+        assert_eq!(pm[1].tool_uses[0].tool, "bash");
+        assert_eq!(pm[2].tool_results[0].text, "ok");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,0 +1,36 @@
+{
+  "jev-compact": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command|read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/agy-jev-compact hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/agy-jev-compact hook",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/agy-jev-compact hook",
+        "timeout": 20
+      }
+    ]
+  }
+}

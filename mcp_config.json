@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "code-mode": {
+      "command": "/bin/sh",
+      "args": ["${PLUGIN_ROOT}/scripts/agy-jev-compact", "mcp"]
+    }
+  }
+}

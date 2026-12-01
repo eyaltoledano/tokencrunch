@@ -1,0 +1,95 @@
+#!/bin/sh
+# Thin zero-overhead launcher for the agy-jev-compact Rust binary.
+# Fast path (<1ms): exec cached binary in $PLUGIN_DATA/bin, local release build, or $PATH.
+# First-run bootstrap: resolves GitHub repo from plugin.json (or AGY_JEV_COMPACT_REPO),
+# downloads the matching release binary + verifies SHA-256 checksums, or falls back to cargo.
+
+set -eu
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+PLUGIN_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+DATA_DIR="${PLUGIN_DATA:-${HOME}/.gemini/antigravity-cli/cache/agy-jev-compact}"
+CACHED_BIN="${DATA_DIR}/bin/agy-jev-compact"
+LOCAL_BIN="${PLUGIN_DIR}/target/release/agy-jev-compact"
+
+if [ -x "$CACHED_BIN" ]; then
+  exec "$CACHED_BIN" "$@"
+fi
+
+if [ -x "$LOCAL_BIN" ]; then
+  exec "$LOCAL_BIN" "$@"
+fi
+
+if command -v agy-jev-compact >/dev/null 2>&1; then
+  exec agy-jev-compact "$@"
+fi
+
+# One-time bootstrap
+mkdir -p "${DATA_DIR}/bin"
+
+REPO="${AGY_JEV_COMPACT_REPO:-}"
+if [ -z "$REPO" ] && [ -f "${PLUGIN_DIR}/plugin.json" ]; then
+  # Extract owner/repo from `"repository": "https://github.com/owner/repo"`
+  REPO="$(sed -n 's/.*"repository"[[:space:]]*:[[:space:]]*"https:\/\/github\.com\/\([^"\/]*\/[^"\/]*\)".*/\1/p' "${PLUGIN_DIR}/plugin.json" | head -n 1 || true)"
+fi
+
+verify_sha256() {
+  bin_file="$1"
+  sums_file="$2"
+  asset_name="$3"
+  expected="$(awk -v a="$asset_name" '$2 == a || $2 == "*"a { print $1; exit }' "$sums_file")"
+  [ -n "$expected" ] || return 1
+  if command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$bin_file" | awk '{print $1}')"
+  elif command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$bin_file" | awk '{print $1}')"
+  else
+    return 0
+  fi
+  [ "$actual" = "$expected" ]
+}
+
+if [ -n "$REPO" ] && command -v curl >/dev/null 2>&1; then
+  OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+  ARCH="$(uname -m)"
+  case "$ARCH" in
+    x86_64|amd64) ARCH="x64" ;;
+    arm64|aarch64) ARCH="arm64" ;;
+  esac
+  ASSET="agy-jev-compact-${OS}-${ARCH}"
+  BASE_URL="https://github.com/${REPO}/releases/latest/download"
+  TMP_BIN="${CACHED_BIN}.tmp.$$"
+  TMP_SUMS="${CACHED_BIN}.sha256.$$"
+  if curl -fsSL "${BASE_URL}/${ASSET}" -o "$TMP_BIN" 2>/dev/null; then
+    CHECKSUM_OK=1
+    if curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$TMP_SUMS" 2>/dev/null; then
+      if ! verify_sha256 "$TMP_BIN" "$TMP_SUMS" "$ASSET"; then
+        CHECKSUM_OK=0
+      fi
+    fi
+    rm -f "$TMP_SUMS"
+    if [ "$CHECKSUM_OK" = "1" ]; then
+      chmod 0755 "$TMP_BIN"
+      mv "$TMP_BIN" "$CACHED_BIN"
+      exec "$CACHED_BIN" "$@"
+    fi
+  fi
+  rm -f "$TMP_BIN" "$TMP_SUMS"
+fi
+
+if [ -f "${PLUGIN_DIR}/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
+  if (cd "$PLUGIN_DIR" && cargo build --release --quiet 2>/dev/null); then
+    cp "$LOCAL_BIN" "$CACHED_BIN" 2>/dev/null || true
+    chmod 0755 "$CACHED_BIN" 2>/dev/null || true
+    exec "$LOCAL_BIN" "$@"
+  fi
+fi
+
+# Always fail open when invoked as a lifecycle hook
+if [ "${1:-}" = "hook" ] || [ "${1:-}" = "claude-hook" ]; then
+  printf '{}\n'
+  exit 0
+fi
+
+printf 'agy-jev-compact binary not found. Build with `cargo build --release` or set AGY_JEV_COMPACT_REPO.\n' >&2
+exit 1

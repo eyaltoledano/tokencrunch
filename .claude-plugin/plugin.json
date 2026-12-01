@@ -1,0 +1,7 @@
+{
+  "name": "agy-jev-compact",
+  "version": "0.1.0",
+  "description": "Ultra-fast Rust command output distiller, BM25+Jev log finder, read narrower, and retry-loop breaker for Claude Code & Antigravity.",
+  "license": "MIT",
+  "hooks": "./claude-hooks/hooks.json"
+}

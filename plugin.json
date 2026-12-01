@@ -1,0 +1,25 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "jev-compact",
+  "displayName": "Jev Compact",
+  "version": "0.1.0",
+  "description": "Ultra-fast Rust context bloat reducer and Jev verbatim anchor compactor that keeps long coding sessions sharp without ending your thread.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Check my current context token usage and tool output bloat with /jev-compact",
+    "Run Jev verbatim anchor scoring on this conversation before compacting",
+    "Search the latest spilled command log for test failures"
+  ],
+  "author": {
+    "name": "Eyal"
+  },
+  "license": "MIT",
+  "keywords": [
+    "context",
+    "compaction",
+    "jev",
+    "tokens",
+    "rust",
+    "performance"
+  ]
+}

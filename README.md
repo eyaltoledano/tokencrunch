@@ -7,15 +7,16 @@
 
 ---
 
-## Why It Stretches Your Subscription
+## What It Does
 
 Most tools wait until your context window is full and then summarize everything away. **`tokencrunch` prevents ~85–90% of token burn *before* compaction ever triggers:**
 
-1. **Command outputs never flood your prompt** — A 387 KB `cargo test`, build, `git fetch`, or Blender log (including `BypassSandbox: true`) is spilled verbatim to disk and distilled down to **1.9 KB** (**99.5% cut**, 14 ms, deterministic Rust — zero model calls).
-2. **Large & repeated file reads stay lean** — Un-ranged reads shrink from **1,000 → 70 lines** (**93% cut**, 2.3 ms offline), and the **Repeat-Read Guard** catches unchanged duplicate reads before they pile up.
-3. **Multi-file research takes 1 turn instead of 10** — `tokencrunch find <dir> "<query>"` and Code Mode MCP (`crunch_query`, `code_exec`) run BM25 + local Ettin-17M/Jev search in **245 ms**.
-4. **Spin loops get stopped cold** — A 3rd identical failing command with zero file edits in between is blocked automatically, saving 30–50k wasted tokens.
-5. **Live history pruning & 200k safety net** — Pi/Oh-My-Pi (`context` hook) and Claude/Codex (`tokencrunch proxy`) prune superseded reads, collapse old `edit` payloads, age out old PNGs, and drop irrelevant older outputs **100% offline** (**96.0% agreement with Jev, 0 false drops, `$0`**).
+- **Spills noisy build/test/git/render logs to disk and distills `387 KB → 1.9 KB`** (keeps exact errors + metrics like `PSNR`/`ms`, strips `\r` progress bars)
+- **Narrows large file reads automatically (`1,000 → 70 lines`) & blocks unchanged repeat-reads**
+- **Kills 3× identical failing command spin loops** before they waste 30–50k tokens
+- **Searches 100k-line logs or whole repos in milliseconds** (zero-alloc BM25 + local Ettin-17M ONNX)
+- **Live context pruning** for Pi / Oh-My-Pi — and Claude Code / Codex via a cache-aware local proxy (prunes stale reads, collapses old edits & ages out old screenshots)
+- **Never ends your session** (100% offline `$0` default, or optional TypeSafe Jev hybrid)
 
 ---
 
@@ -36,16 +37,19 @@ Most tools wait until your context window is full and then summarize everything 
 
 ### 1. Install
 ```bash
-# Antigravity (agy) plugin
-agy plugin install https://github.com/eyaltoledano/tokencrunch
-
 # Homebrew (macOS / Linux)
 brew install eyaltoledano/tap/tokencrunch
 
-# Cargo / npm / from source
-cargo install tokencrunch            # or: npm i -g tokencrunch
+# Cargo (crates.io)
+cargo install tokencrunch
+
+# npm / npx
+npm i -g tokencrunch                 # or: npx tokencrunch doctor
+
+# Antigravity (agy) plugin
+agy plugin install https://github.com/eyaltoledano/tokencrunch
 ```
-*(Need a minimal ~2.5 MB binary without local ONNX? Build with `cargo install tokencrunch --no-default-features`.)*
+Prebuilt binaries + `SHA256SUMS.txt` are also on [GitHub Releases](https://github.com/eyaltoledano/tokencrunch/releases/latest). *(Need a minimal ~2.5 MB binary without local ONNX? Build with `cargo install tokencrunch --no-default-features`.)*
 
 ### 2. Pick mode & auto-wire every harness (2 commands)
 ```bash

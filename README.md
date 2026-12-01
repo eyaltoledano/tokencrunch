@@ -32,18 +32,20 @@ Most tools wait until your context window is full and then summarize everything 
 
 ---
 
-## Quickstart (TL;DR)
+## Quickstart
 
-### 1. Install the binary
+### 1. Install
 ```bash
-# Antigravity (agy) plugin (auto-fetches verified release binary)
+# Antigravity (agy) plugin
 agy plugin install https://github.com/eyaltoledano/tokencrunch
 
-# Or install on PATH for ALL harnesses (from source / crates.io / Homebrew / npm)
-git clone https://github.com/eyaltoledano/tokencrunch && cd tokencrunch && cargo install --path .
-# Packaging templates included for Homebrew (`packaging/homebrew/tokencrunch.rb`) & npm (`packaging/npm/`)
+# Homebrew (macOS / Linux)
+brew install eyaltoledano/tap/tokencrunch
+
+# Cargo / npm / from source
+cargo install tokencrunch            # or: npm i -g tokencrunch
 ```
-*(Need a tiny ~2.5 MB binary without ONNX Runtime? Add `--no-default-features`.)*
+*(Need a minimal ~2.5 MB binary without local ONNX? Build with `cargo install tokencrunch --no-default-features`.)*
 
 ### 2. Pick mode & auto-wire every harness (2 commands)
 ```bash
@@ -82,7 +84,7 @@ tokencrunch stats                                   # cumulative tokens, 200k wi
 
 ---
 
-## Everyday CLI
+## CLI
 
 | Command | What it does |
 | --- | --- |

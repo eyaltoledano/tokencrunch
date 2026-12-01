@@ -1,12 +1,12 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
-  "name": "jev-compact",
-  "displayName": "Jev Compact",
-  "version": "0.6.0",
+  "name": "tokencrunch",
+  "displayName": "TokenCrunch",
+  "version": "0.7.0",
   "description": "Ultra-fast Rust context bloat reducer, Code Mode MCP, and Jev verbatim anchor compactor that keeps long coding sessions sharp without ending your thread.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Check my current context token usage and tool output bloat with /jev-compact",
+    "Check my current context token usage and tool output bloat with /tokencrunch",
     "Run Jev verbatim anchor scoring on this conversation before compacting",
     "Search the latest spilled command log for test failures"
   ],
@@ -14,8 +14,8 @@
     "name": "Eyal Toledano",
     "url": "https://github.com/eyaltoledano"
   },
-  "homepage": "https://github.com/eyaltoledano/agy-jev-compact",
-  "repository": "https://github.com/eyaltoledano/agy-jev-compact",
+  "homepage": "https://github.com/eyaltoledano/tokencrunch",
+  "repository": "https://github.com/eyaltoledano/tokencrunch",
   "license": "MIT",
   "keywords": [
     "context",

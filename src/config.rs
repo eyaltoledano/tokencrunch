@@ -103,63 +103,57 @@ impl Config {
             cfg.extra_skip_commands.extend(rules.skip_commands);
         }
 
-        // Environment overrides
-        if let Ok(v) = env::var("AGY_JEV_MODEL") {
-            if !v.trim().is_empty() {
-                cfg.model = v;
-            }
+        // Environment overrides (TOKENCRUNCH_* primary, AGY_JEV_* legacy fallback)
+        if let Some(v) = env_str2("TOKENCRUNCH_MODEL", "AGY_JEV_MODEL") {
+            cfg.model = v;
         }
-        if let Ok(v) = env::var("AGY_JEV_BASE_URL") {
-            if !v.trim().is_empty() {
-                cfg.base_url = v;
-            }
+        if let Some(v) = env_str2("TOKENCRUNCH_BASE_URL", "AGY_JEV_BASE_URL") {
+            cfg.base_url = v;
         }
-        if let Some(v) = env_usize("AGY_JEV_COMPACT_AT_TOKENS") {
+        if let Some(v) = env_usize2("TOKENCRUNCH_COMPACT_AT_TOKENS", "AGY_JEV_COMPACT_AT_TOKENS") {
             cfg.compact_at_tokens = v;
         }
-        if let Some(v) = env_f64("AGY_JEV_KEEP_THRESHOLD") {
+        if let Some(v) = env_f642("TOKENCRUNCH_KEEP_THRESHOLD", "AGY_JEV_KEEP_THRESHOLD") {
             cfg.keep_threshold = v;
         }
-        if let Some(v) = env_usize("AGY_JEV_PRESERVE_RECENT") {
+        if let Some(v) = env_usize2("TOKENCRUNCH_PRESERVE_RECENT", "AGY_JEV_PRESERVE_RECENT") {
             cfg.preserve_recent_messages = v;
         }
-        if let Some(v) = env_usize("AGY_JEV_TRUNCATE_HEAD_CHARS") {
+        if let Some(v) = env_usize2("TOKENCRUNCH_TRUNCATE_HEAD_CHARS", "AGY_JEV_TRUNCATE_HEAD_CHARS") {
             cfg.truncate_head_chars = v;
         }
-        if let Some(v) = env_f64("AGY_JEV_MIN_REDUCTION") {
+        if let Some(v) = env_f642("TOKENCRUNCH_MIN_REDUCTION", "AGY_JEV_MIN_REDUCTION") {
             cfg.min_reduction_ratio = v;
         }
-        if let Some(v) = env_bool("AGY_JEV_CMD_DISTILL") {
+        if let Some(v) = env_bool2("TOKENCRUNCH_CMD_DISTILL", "AGY_JEV_CMD_DISTILL") {
             cfg.enable_cmd_distill = v;
         }
-        if let Some(v) = env_usize("AGY_JEV_CMD_MIN_BYTES") {
+        if let Some(v) = env_usize2("TOKENCRUNCH_CMD_MIN_BYTES", "AGY_JEV_CMD_MIN_BYTES") {
             cfg.cmd_distill_min_bytes = v;
         }
-        if let Some(v) = env_bool("AGY_JEV_READ_NARROW") {
+        if let Some(v) = env_bool2("TOKENCRUNCH_READ_NARROW", "AGY_JEV_READ_NARROW") {
             cfg.enable_read_narrow = v;
         }
-        if let Some(v) = env_usize("AGY_JEV_READ_MIN_LINES") {
+        if let Some(v) = env_usize2("TOKENCRUNCH_READ_MIN_LINES", "AGY_JEV_READ_MIN_LINES") {
             cfg.read_narrow_min_lines = v;
         }
-        if let Some(v) = env_bool("AGY_JEV_AUTO_ANCHOR") {
+        if let Some(v) = env_bool2("TOKENCRUNCH_AUTO_ANCHOR", "AGY_JEV_AUTO_ANCHOR") {
             cfg.enable_auto_anchor = v;
         }
-        if let Some(v) = env_bool("AGY_JEV_AUTO_COMPACT_INJECT") {
+        if let Some(v) = env_bool2("TOKENCRUNCH_AUTO_COMPACT_INJECT", "AGY_JEV_AUTO_COMPACT_INJECT") {
             cfg.auto_compact_inject = v;
         }
-        if let Some(v) = env_bool("AGY_JEV_LOOP_GUARD") {
+        if let Some(v) = env_bool2("TOKENCRUNCH_LOOP_GUARD", "AGY_JEV_LOOP_GUARD") {
             cfg.enable_loop_guard = v;
         }
-        if let Some(v) = env_usize("AGY_JEV_LOOP_GUARD_MAX") {
+        if let Some(v) = env_usize2("TOKENCRUNCH_LOOP_GUARD_MAX", "AGY_JEV_LOOP_GUARD_MAX") {
             cfg.loop_guard_max_failures = v.max(1);
         }
-        if let Some(v) = env_bool("AGY_JEV_OPT_IN_ONLY") {
+        if let Some(v) = env_bool2("TOKENCRUNCH_OPT_IN_ONLY", "AGY_JEV_OPT_IN_ONLY") {
             cfg.opt_in_only = v;
         }
-        if let Ok(v) = env::var("AGY_JEV_SCORER") {
-            if !v.trim().is_empty() {
-                cfg.scorer_mode = v.trim().to_ascii_lowercase();
-            }
+        if let Some(v) = env_str2("TOKENCRUNCH_MODE", "AGY_JEV_SCORER") {
+            cfg.scorer_mode = v.to_ascii_lowercase();
         }
 
         if cfg.api_key.as_deref().map(str::is_empty).unwrap_or(true) {
@@ -170,15 +164,15 @@ impl Config {
     }
 
     /// Evaluates per-session activation:
-    /// 1. `AGY_JEV_DISABLED=1` always disables for this session.
-    /// 2. `AGY_JEV_ENABLED=1|0` explicitly enables/disables for this session.
-    /// 3. Per-conversation marker (`agy-jev-compact enable/disable <conv-id>`).
+    /// 1. `TOKENCRUNCH_DISABLED=1` (or `AGY_JEV_DISABLED=1`) always disables for this session.
+    /// 2. `TOKENCRUNCH_ENABLED=1|0` explicitly enables/disables for this session.
+    /// 3. Per-conversation marker (`tokencrunch on/off <conv-id>`).
     /// 4. Otherwise active unless `optInOnly: true` is configured.
     pub fn is_active_for_session(&self, conversation_id: Option<&str>) -> bool {
-        if env_bool("AGY_JEV_DISABLED") == Some(true) {
+        if env_bool2("TOKENCRUNCH_DISABLED", "AGY_JEV_DISABLED") == Some(true) {
             return false;
         }
-        if let Some(explicit) = env_bool("AGY_JEV_ENABLED") {
+        if let Some(explicit) = env_bool2("TOKENCRUNCH_ENABLED", "AGY_JEV_ENABLED") {
             return explicit;
         }
         if let Some(cid) = conversation_id.filter(|s| !s.is_empty()) {
@@ -195,9 +189,18 @@ impl Config {
 
     fn load_json_config() -> Option<Self> {
         let home = home_dir()?;
-        let path = home.join(".gemini/config/agy-jev-compact.json");
-        let text = fs::read_to_string(path).ok()?;
-        serde_json::from_str(&text).ok()
+        for rel in [
+            ".gemini/config/tokencrunch.json",
+            ".gemini/config/agy-jev-compact.json",
+        ] {
+            let path = home.join(rel);
+            if let Ok(text) = fs::read_to_string(path) {
+                if let Ok(cfg) = serde_json::from_str(&text) {
+                    return Some(cfg);
+                }
+            }
+        }
+        None
     }
 
     fn load_repo_rules(cwd: Option<&Path>) -> Option<RepoRules> {
@@ -205,11 +208,13 @@ impl Config {
             .map(PathBuf::from)
             .or_else(|| env::current_dir().ok())?;
         for _ in 0..8 {
-            let cand = dir.join(".agy-jev-compact.json");
-            if cand.is_file() {
-                if let Ok(text) = fs::read_to_string(&cand) {
-                    if let Ok(rules) = serde_json::from_str::<RepoRules>(&text) {
-                        return Some(rules);
+            for fname in [".tokencrunch.json", ".agy-jev-compact.json"] {
+                let cand = dir.join(fname);
+                if cand.is_file() {
+                    if let Ok(text) = fs::read_to_string(&cand) {
+                        if let Ok(rules) = serde_json::from_str::<RepoRules>(&text) {
+                            return Some(rules);
+                        }
                     }
                 }
             }
@@ -232,14 +237,14 @@ pub fn plugin_data_dir() -> PathBuf {
         }
     }
     if let Some(home) = home_dir() {
-        return home.join(".gemini/antigravity-cli/cache/agy-jev-compact");
+        return home.join(".gemini/antigravity-cli/cache/tokencrunch");
     }
-    PathBuf::from("/tmp/agy-jev-compact")
+    PathBuf::from("/tmp/tokencrunch")
 }
 
 pub fn overrides_dir() -> PathBuf {
     if let Some(home) = home_dir() {
-        return home.join(".gemini/config/agy-jev-compact-state");
+        return home.join(".gemini/config/tokencrunch-state");
     }
     plugin_data_dir()
 }
@@ -297,6 +302,7 @@ pub fn resolve_api_key_with_source(cwd: Option<&Path>) -> Option<(String, String
 
     if let Some(home) = home_dir() {
         for rel in [
+            ".gemini/config/tokencrunch.env",
             ".gemini/config/agy-jev-compact.env",
             ".gemini/.env",
             ".env",
@@ -374,6 +380,30 @@ pub fn read_dotenv_key(path: &Path, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn env_str2(primary: &str, legacy: &str) -> Option<String> {
+    for k in [primary, legacy] {
+        if let Ok(v) = env::var(k) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn env_usize2(primary: &str, legacy: &str) -> Option<usize> {
+    env_usize(primary).or_else(|| env_usize(legacy))
+}
+
+fn env_f642(primary: &str, legacy: &str) -> Option<f64> {
+    env_f64(primary).or_else(|| env_f64(legacy))
+}
+
+fn env_bool2(primary: &str, legacy: &str) -> Option<bool> {
+    env_bool(primary).or_else(|| env_bool(legacy))
 }
 
 fn env_usize(name: &str) -> Option<usize> {

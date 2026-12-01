@@ -67,7 +67,7 @@ fn main() -> ExitCode {
         "init" | "setup" => run_init(&args[1..]),
         "doctor" => run_doctor(),
         "version" | "--version" | "-V" => {
-            println!("agy-jev-compact {VERSION}");
+            println!("tokencrunch {VERSION}");
             ExitCode::SUCCESS
         }
         "help" | "--help" | "-h" => {
@@ -124,7 +124,7 @@ fn run_exec(args: &[String]) -> ExitCode {
 
     if cmd_parts.is_empty() {
         eprintln!(
-            "usage: agy-jev-compact exec [--spill <path>] [--min-bytes <n>] [--conv <id>] -- <command>"
+            "usage: tokencrunch exec [--spill <path>] [--min-bytes <n>] [--conv <id>] -- <command>"
         );
         return ExitCode::from(2);
     }
@@ -137,7 +137,7 @@ fn run_exec(args: &[String]) -> ExitCode {
     match exec_and_distill(&cmd, spill.as_deref(), min_bytes, conv_id.as_deref()) {
         Ok(code) => ExitCode::from((code & 0xff) as u8),
         Err(e) => {
-            eprintln!("agy-jev-compact exec error: {e}");
+            eprintln!("tokencrunch exec error: {e}");
             ExitCode::from(1)
         }
     }
@@ -170,7 +170,7 @@ fn run_distill(args: &[String]) -> ExitCode {
     match distill_stdin(spill.as_deref(), min_bytes, conv_id.as_deref()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("agy-jev-compact distill error: {e}");
+            eprintln!("tokencrunch distill error: {e}");
             ExitCode::from(1)
         }
     }
@@ -178,7 +178,7 @@ fn run_distill(args: &[String]) -> ExitCode {
 
 fn run_query(args: &[String]) -> ExitCode {
     if args.is_empty() {
-        eprintln!("usage: agy-jev-compact query <question> [--dir <path>] [--ext rs,ts] [--top N] [--no-jev] [files...]");
+        eprintln!("usage: tokencrunch query <question> [--dir <path>] [--ext rs,ts] [--top N] [--no-jev] [files...]");
         return ExitCode::from(2);
     }
     let question = &args[0];
@@ -222,7 +222,7 @@ fn run_query(args: &[String]) -> ExitCode {
         "id": 1,
         "method": "tools/call",
         "params": {
-            "name": "jev_query",
+            "name": "crunch_query",
             "arguments": {
                 "question": question,
                 "dir": dir,
@@ -264,7 +264,7 @@ fn run_query(args: &[String]) -> ExitCode {
 
 fn run_find(args: &[String]) -> ExitCode {
     if args.len() < 2 {
-        eprintln!("usage: agy-jev-compact find <log-file|dir> <query> [--top <n>] [--ext rs,ts] [--jev|--local]");
+        eprintln!("usage: tokencrunch find <log-file|dir> <query> [--top <n>] [--ext rs,ts] [--jev|--local]");
         return ExitCode::from(2);
     }
     let path = PathBuf::from(&args[0]);
@@ -324,7 +324,7 @@ fn run_find(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("agy-jev-compact find error: {e}");
+            eprintln!("tokencrunch find error: {e}");
             ExitCode::from(1)
         }
     }
@@ -333,7 +333,7 @@ fn run_find(args: &[String]) -> ExitCode {
 fn run_compact(args: &[String]) -> ExitCode {
     if args.is_empty() {
         eprintln!(
-            "usage: agy-jev-compact compact <transcript-path|conversation-id> [--format auto|agy|claude|codex|pi] [--scorer hybrid|local|jev] [--anchors-out <path>] [--json]"
+            "usage: tokencrunch compact <transcript-path|conversation-id> [--format auto|agy|claude|codex|pi] [--scorer hybrid|local|jev] [--anchors-out <path>] [--json]"
         );
         return ExitCode::from(2);
     }
@@ -388,7 +388,7 @@ fn run_compact(args: &[String]) -> ExitCode {
     let cfg = Config::load(None);
     let mode = scorer_override.unwrap_or_else(|| ScorerMode::parse_str(&cfg.scorer_mode));
     if mode == ScorerMode::Jev && cfg.api_key.is_none() {
-        eprintln!("TYPESAFE_API_KEY is not configured (use `--scorer local` for offline mode, or run `agy-jev-compact init`)");
+        eprintln!("TYPESAFE_API_KEY is not configured (use `--scorer local` for offline mode, or run `tokencrunch init`)");
         return ExitCode::from(1);
     }
 
@@ -441,7 +441,7 @@ fn run_compact(args: &[String]) -> ExitCode {
     } else {
         let pct = (result.stats.reduction_ratio() * 100.0).round() as usize;
         println!(
-            "agy-jev-compact: {pct}% reduction ({} -> {} chars) | {} calls ({} kept, {} truncated, {} dropped, {} pinned) | scored {} local + {} Jev | state ~{} tok ({}) in {} req ({}ms)",
+            "tokencrunch: {pct}% reduction ({} -> {} chars) | {} calls ({} kept, {} truncated, {} dropped, {} pinned) | scored {} local + {} Jev | state ~{} tok ({}) in {} req ({}ms)",
             result.stats.chars_before,
             result.stats.chars_after,
             result.stats.calls,
@@ -470,7 +470,7 @@ fn run_compact(args: &[String]) -> ExitCode {
 
 fn run_status(args: &[String]) -> ExitCode {
     if args.is_empty() {
-        eprintln!("usage: agy-jev-compact status <transcript-path|conversation-id>");
+        eprintln!("usage: tokencrunch status <transcript-path|conversation-id>");
         return ExitCode::from(2);
     }
     let path = match resolve_transcript_path(&args[0]) {
@@ -532,7 +532,7 @@ fn run_stats(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let label = conv_id.unwrap_or("all sessions");
-    println!("agy-jev-compact savings ({label}):");
+    println!("tokencrunch savings ({label}):");
     let cmd_pct = if m.cmd_raw_bytes > 0 {
         (m.cmd_raw_bytes.saturating_sub(m.cmd_out_bytes) * 100) / m.cmd_raw_bytes
     } else {
@@ -558,7 +558,7 @@ fn run_stats(args: &[String]) -> ExitCode {
 fn run_xray(args: &[String]) -> ExitCode {
     if args.is_empty() {
         eprintln!(
-            "usage: agy-jev-compact xray <transcript-path|conversation-id> [--top <n>] [--format auto|agy|claude|codex|pi] [--retune] [--force] [--json]\n       agy-jev-compact xray --retune --all [--sessions <n>] [--force] [--json]"
+            "usage: tokencrunch xray <transcript-path|conversation-id> [--top <n>] [--format auto|agy|claude|codex|pi] [--retune] [--force] [--json]\n       tokencrunch xray --retune --all [--sessions <n>] [--force] [--json]"
         );
         return ExitCode::from(2);
     }
@@ -618,7 +618,7 @@ fn run_xray(args: &[String]) -> ExitCode {
         let cwd = env::current_dir().ok();
         let cfg = Config::load(cwd.as_deref());
         let Some(api_key) = cfg.api_key.as_deref() else {
-            eprintln!("xray --retune --all requires TYPESAFE_API_KEY (run `agy-jev-compact init`).");
+            eprintln!("xray --retune --all requires TYPESAFE_API_KEY (run `tokencrunch init`).");
             return ExitCode::from(1);
         };
         let jev = JevClient::new(
@@ -722,7 +722,7 @@ fn run_xray(args: &[String]) -> ExitCode {
     let cwd = env::current_dir().ok();
     let cfg = Config::load(cwd.as_deref());
     let Some(api_key) = cfg.api_key.as_deref() else {
-        eprintln!("xray --retune requires TYPESAFE_API_KEY (run `agy-jev-compact init`).");
+        eprintln!("xray --retune requires TYPESAFE_API_KEY (run `tokencrunch init`).");
         return ExitCode::from(1);
     };
     let jev = JevClient::new(
@@ -799,7 +799,7 @@ fn run_init(args: &[String]) -> ExitCode {
 
     if let Some(key) = api_key_to_write {
         if let Some(home) = config::home_dir() {
-            let env_path = home.join(".gemini/config/agy-jev-compact.env");
+            let env_path = home.join(".gemini/config/tokencrunch.env");
             if let Some(parent) = env_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -856,7 +856,7 @@ fn run_toggle(args: &[String], enabled: bool) -> ExitCode {
         .unwrap_or_default();
     if cid.trim().is_empty() {
         eprintln!(
-            "usage: agy-jev-compact {} <conversation-id>  (or set ANTIGRAVITY_CONVERSATION_ID)",
+            "usage: tokencrunch {} <conversation-id>  (or set ANTIGRAVITY_CONVERSATION_ID)",
             if enabled { "enable" } else { "disable" }
         );
         return ExitCode::from(2);
@@ -864,7 +864,7 @@ fn run_toggle(args: &[String], enabled: bool) -> ExitCode {
     match config::set_conversation_override(&cid, enabled) {
         Ok(()) => {
             println!(
-                "agy-jev-compact {} for conversation {cid}",
+                "tokencrunch {} for conversation {cid}",
                 if enabled { "ENABLED" } else { "DISABLED" }
             );
             ExitCode::SUCCESS
@@ -919,7 +919,7 @@ fn run_model(args: &[String]) -> ExitCode {
             println!("  size_on_disk: {:.2} MB", st.total_bytes as f64 / 1e6);
             if !st.missing_files.is_empty() {
                 println!("  missing:      {}", st.missing_files.join(", "));
-                println!("  install via:  agy-jev-compact model pull");
+                println!("  install via:  tokencrunch model pull");
             }
             ExitCode::SUCCESS
         }
@@ -1223,20 +1223,20 @@ fn run_mode(args: &[String]) -> ExitCode {
         eprintln!("HOME not set");
         return ExitCode::from(1);
     };
-    let cfg_path = home.join(".gemini/config/agy-jev-compact.json");
+    let cfg_path = home.join(".gemini/config/tokencrunch.json");
     if args.is_empty() {
         let cfg = Config::load(None);
         let st = rerank::status();
         println!("Current scorer mode: {}", cfg.scorer_mode);
         println!(
             "  local Ettin-17M: {}",
-            if st.installed { "installed" } else { "not downloaded (run `agy-jev-compact model pull`)" }
+            if st.installed { "installed" } else { "not downloaded (run `tokencrunch model pull`)" }
         );
         println!(
             "  TYPESAFE_API_KEY: {}",
             if cfg.api_key.is_some() { "configured" } else { "not set" }
         );
-        println!("Switch with: agy-jev-compact mode local | hybrid | jev");
+        println!("Switch with: tokencrunch mode local | hybrid | jev");
         return ExitCode::SUCCESS;
     }
 
@@ -1275,7 +1275,7 @@ fn run_mode(args: &[String]) -> ExitCode {
         }
     }
     if mode == "jev" && Config::load(None).api_key.is_none() {
-        eprintln!("Note: TYPESAFE_API_KEY is not set yet. Run `agy-jev-compact setup` to add it.");
+        eprintln!("Note: TYPESAFE_API_KEY is not set yet. Run `tokencrunch setup` to add it.");
     }
     ExitCode::SUCCESS
 }
@@ -1289,12 +1289,12 @@ fn run_doctor() -> ExitCode {
         .unwrap_or_else(|_| "(unknown)".to_string());
     let key_status = match config::resolve_api_key_with_source(cwd.as_deref()) {
         Some((_, src)) => format!("ok ({src})"),
-        None => "missing (set TYPESAFE_API_KEY or add to ~/.gemini/config/agy-jev-compact.env)"
+        None => "missing (set TYPESAFE_API_KEY or add to ~/.gemini/config/tokencrunch.env)"
             .to_string(),
     };
     let data_dir = config::plugin_data_dir();
     let data_ok = std::fs::create_dir_all(&data_dir).is_ok();
-    println!("agy-jev-compact doctor (v{VERSION})");
+    println!("tokencrunch doctor (v{VERSION})");
     println!("  binary:          {exe}");
     println!("  shell:           {}", distill::resolve_shell());
     println!("  api_key:         {key_status}");
@@ -1316,7 +1316,7 @@ fn run_doctor() -> ExitCode {
         if st.installed {
             format!("installed, {:.1} MB", st.total_bytes as f64 / 1e6)
         } else if st.compiled_in {
-            "not downloaded (run `agy-jev-compact model pull`)".to_string()
+            "not downloaded (run `tokencrunch model pull`)".to_string()
         } else {
             "disabled at compile time".to_string()
         }
@@ -1350,7 +1350,7 @@ fn run_doctor() -> ExitCode {
 
 fn print_help() {
     println!(
-        "agy-jev-compact {VERSION} — Fast Rust context optimizer & offline/Jev compactor\n\
+        "tokencrunch {VERSION} — Fast Rust context optimizer & offline/Jev compactor\n\
          \n\
          EVERYDAY COMMANDS:\n\
            setup [--api-key KEY]               Guided setup: save key / install plugin / verify\n\
@@ -1368,7 +1368,7 @@ fn print_help() {
            train [--force] [--reset]           Distill logged Jev scores into 128B local weights\n\
            query \"<q>\" [--dir P] [--no-jev]    Direct alias for multi-file `find <dir> \"<q>\"`\n\
            hook | claude-hook | codex-hook     Lifecycle hook entrypoints (Antigravity, Claude Code, Codex)\n\
-           mcp                                 Stdio Code Mode MCP server (`jev_query`, `code_exec`)\n\
+           mcp                                 Stdio Code Mode MCP server (`crunch_query`, `code_exec`)\n\
            exec | distill | prune-context      Stream distiller & Pi live `context` pruner\n"
     );
 }

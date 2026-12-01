@@ -1,16 +1,16 @@
 [package]
-name = "agy-jev-compact"
-version = "0.6.0"
+name = "tokencrunch"
+version = "0.7.0"
 edition = "2021"
-description = "Ultra-fast Rust context bloat reducer, Code Mode MCP, and Jev verbatim anchor compactor for Google Antigravity (agy)"
+description = "Fast Rust context optimizer, Code Mode MCP, offline Ettin-17M ONNX reranker, and verbatim compactor for AI coding agents"
 license = "MIT"
-repository = "https://github.com/eyaltoledano/agy-jev-compact"
-homepage = "https://github.com/eyaltoledano/agy-jev-compact"
-keywords = ["antigravity", "agy", "jev", "compaction", "llm"]
+repository = "https://github.com/eyaltoledano/tokencrunch"
+homepage = "https://github.com/eyaltoledano/tokencrunch"
+keywords = ["ai", "agents", "context", "compaction", "mcp"]
 categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
-name = "agy-jev-compact"
+name = "tokencrunch"
 path = "src/main.rs"
 
 [features]

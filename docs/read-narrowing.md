@@ -2,7 +2,7 @@
 
 When an agent calls `read_file` / `Read` without line bounds on a large file (`> 300 lines` by default), dumping 1,500 lines into context burns thousands of tokens — most of which are unrelated to the current question.
 
-`agy-jev-compact` proactively rewrites the `PreToolUse` arguments to include targeted `StartLine` / `EndLine` bounds before the file is ever read.
+`tokencrunch` proactively rewrites the `PreToolUse` arguments to include targeted `StartLine` / `EndLine` bounds before the file is ever read.
 
 ## Three-tier narrowing pipeline
 
@@ -21,7 +21,7 @@ When an agent calls `read_file` / `Read` without line bounds on a large file (`>
 
 ## Configuration
 
-In `~/.gemini/config/agy-jev-compact.json` or `.agy-jev-compact.json`:
+In `~/.gemini/config/tokencrunch.json` or `.tokencrunch.json`:
 
 ```json
 {

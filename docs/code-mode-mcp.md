@@ -1,10 +1,10 @@
-# Code Mode MCP (`jev_query` & `code_exec`)
+# Code Mode MCP (`crunch_query` & `code_exec`)
 
 Traditional coding agents often burn 8–12 sequential tool turns just to locate a symbol across files or inspect a dataset (`find` → `read_file` → `read_file` → `read_file`). Every extra turn re-sends the entire prompt prefix and adds seconds of round-trip latency.
 
-`agy-jev-compact mcp` ships a zero-dependency stdio **JSON-RPC 2.0 MCP server** with two lazy-loaded tools (**0 startup tokens** in Antigravity until invoked):
+`tokencrunch mcp` ships a zero-dependency stdio **JSON-RPC 2.0 MCP server** with two lazy-loaded tools (**0 startup tokens** in Antigravity until invoked):
 
-## 1. `jev_query` — Multi-file BM25 + Jev search
+## 1. `crunch_query` — Multi-file BM25 + Jev search
 
 Replaces a chain of `grep` + `read_file` turns with a single targeted call:
 
@@ -17,8 +17,8 @@ Replaces a chain of `grep` + `read_file` turns with a single targeted call:
 
 ### CLI equivalent
 ```bash
-agy-jev-compact query "where is sandbox binary staged?" --dir src --ext rs --top 5
-agy-jev-compact query "retry loop breaker" --dir src --no-jev   # 100% offline BM25
+tokencrunch query "where is sandbox binary staged?" --dir src --ext rs --top 5
+tokencrunch query "retry loop breaker" --dir src --no-jev   # 100% offline BM25
 ```
 
 ## 2. `code_exec` — Local script execution with auto-distillation
@@ -32,6 +32,6 @@ Runs a short one-off script (`python3`, `node`, or `sh`) locally to filter logs,
 ## Enabling in harnesses
 
 - **Antigravity (`agy`):** Auto-configured via `mcp_config.json` + `rules/code-mode.md` (`trigger: model_decision`).
-- **Codex:** `codex mcp add jev-compact -- agy-jev-compact mcp`
-- **Claude Code:** `claude mcp add jev-compact -- agy-jev-compact mcp`
-- **Pi (`pi.dev`):** Registered automatically as the `jev_query` tool by `pi-extension/agy-jev-compact.ts`.
+- **Codex:** `codex mcp add tokencrunch -- tokencrunch mcp`
+- **Claude Code:** `claude mcp add tokencrunch -- tokencrunch mcp`
+- **Pi (`pi.dev`):** Registered automatically as the `crunch_query` tool by `pi-extension/tokencrunch.ts`.

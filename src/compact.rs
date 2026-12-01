@@ -777,7 +777,7 @@ fn truncated_result_text(text: &str, is_error: bool, head_chars: usize) -> Strin
         String::new()
     };
     format!(
-        "{head}[agy-jev-compact truncated {} chars of this tool result{}; re-run the tool if needed]",
+        "{head}[tokencrunch truncated {} chars of this tool result{}; re-run the tool if needed]",
         total - head_chars,
         if is_error { " (error)" } else { "" }
     )
@@ -883,7 +883,7 @@ pub fn compact(
 /// - `ScorerMode::Local` (or `asker == None`): tiny 128-byte in-binary Rust model (<0.1ms, offline)
 /// - `ScorerMode::Hybrid`: confident keeps/drops resolved locally, ambiguous middle (`0.25..0.75`) sent to Jev
 /// - `ScorerMode::Jev`: all candidate calls sent to Jev concurrently
-/// Whenever Jev scores calls, logs numeric-only feature+label samples for `agy-jev-compact train`.
+/// Whenever Jev scores calls, logs numeric-only feature+label samples for `tokencrunch train`.
 pub fn compact_with_mode(
     messages: &[Message],
     asker: Option<&dyn JevAsker>,
@@ -1268,7 +1268,7 @@ mod tests {
         assert!(raw_msgs[2]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("[pruned by agy-jev-compact"));
+            .contains("[pruned by tokencrunch"));
     }
 }
 
@@ -1418,11 +1418,11 @@ pub fn prune_pi_context(
             continue;
         };
         let cur_text = extract_pi_text(v.get("content"));
-        if cur_text.len() < min_result_chars || cur_text.starts_with("[pruned by agy-jev-compact") {
+        if cur_text.len() < min_result_chars || cur_text.starts_with("[pruned by tokencrunch") {
             continue;
         }
         let stub = format!(
-            "[pruned by agy-jev-compact · {tool_name} ({} chars) · older irrelevant output dropped]",
+            "[pruned by tokencrunch · {tool_name} ({} chars) · older irrelevant output dropped]",
             cur_text.len()
         );
         if let Some(obj) = v.as_object_mut() {

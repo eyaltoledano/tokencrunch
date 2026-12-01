@@ -1,10 +1,10 @@
 # Move 1: Streaming Command Distiller & BM25 Log Finder
 
-Large build, test, and diff outputs are the #1 source of context bloat in coding agents. Instead of letting a 400 KB `cargo test` or `ninja` log flood the model's context window, `agy-jev-compact` intercepts bulky command outputs, saves the **complete verbatim output** to disk, and returns a compact, lossless-indexed summary.
+Large build, test, and diff outputs are the #1 source of context bloat in coding agents. Instead of letting a 400 KB `cargo test` or `ninja` log flood the model's context window, `tokencrunch` intercepts bulky command outputs, saves the **complete verbatim output** to disk, and returns a compact, lossless-indexed summary.
 
 ## How it works
 
-1. **PreToolUse interception (`hook` / `claude-hook` / `codex-hook`)** wraps qualifying `run_command` / `Bash` / `shell` calls with `agy-jev-compact exec --spill <log> -- <cmd>` (using a hardlinked binary inside the workspace scratch dir so sandboxed execution always succeeds).
+1. **PreToolUse interception (`hook` / `claude-hook` / `codex-hook`)** wraps qualifying `run_command` / `Bash` / `shell` calls with `tokencrunch exec --spill <log> -- <cmd>` (using a hardlinked binary inside the workspace scratch dir so sandboxed execution always succeeds).
 2. **Pass-through under threshold:** If combined stdout + stderr is `< 4 KB` (configurable via `cmdDistillMinBytes`), output passes through untouched with zero formatting changes.
 3. **Structured distillation (`>= 4 KB`):**
    - Full verbatim output is written to `<artifactDir>/scratch/cmd-logs/step-<id>.log`.
@@ -22,8 +22,8 @@ Large build, test, and diff outputs are the #1 source of context bloat in coding
 When the agent needs exact lines from any spilled log, it runs:
 
 ```bash
-agy-jev-compact find <spill.log> "<query>" --top 5
-agy-jev-compact find <spill.log> "<query>" --top 5 --jev   # optional Jev semantic rerank
+tokencrunch find <spill.log> "<query>" --top 5
+tokencrunch find <spill.log> "<query>" --top 5 --jev   # optional Jev semantic rerank
 ```
 
 - Uses a zero-allocation byte-slice **Okapi BM25** index over overlapping line windows.
@@ -34,15 +34,15 @@ agy-jev-compact find <spill.log> "<query>" --top 5 --jev   # optional Jev semant
 
 ```bash
 # Run any command with distillation
-agy-jev-compact exec --spill /tmp/build.log --min-bytes 4096 -- cargo test
+tokencrunch exec --spill /tmp/build.log --min-bytes 4096 -- cargo test
 
 # Distill stdin in pipes (used by Pi's tool_result hook)
-cargo test 2>&1 | agy-jev-compact distill --cmd "cargo test" --spill /tmp/test.log
+cargo test 2>&1 | tokencrunch distill --cmd "cargo test" --spill /tmp/test.log
 ```
 
-## Per-repo custom patterns (`.agy-jev-compact.json`)
+## Per-repo custom patterns (`.tokencrunch.json`)
 
-Drop a `.agy-jev-compact.json` file in any repository root to tune distillation for project-specific tools:
+Drop a `.tokencrunch.json` file in any repository root to tune distillation for project-specific tools:
 
 ```json
 {

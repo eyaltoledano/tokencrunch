@@ -77,7 +77,7 @@ pub fn handle_jsonrpc(req: &Value) -> Option<Value> {
                         "tools": {}
                     },
                     "serverInfo": {
-                        "name": "agy-jev-compact",
+                        "name": "tokencrunch",
                         "version": env!("CARGO_PKG_VERSION")
                     }
                 }
@@ -90,7 +90,7 @@ pub fn handle_jsonrpc(req: &Value) -> Option<Value> {
             "result": {
                 "tools": [
                     {
-                        "name": "jev_query",
+                        "name": "crunch_query",
                         "description": "Code-Mode multi-file/log search: runs fast local BM25 recall across files or a directory (~5ms) then semantically reranks top windows with Jev (~200ms), returning only verbatim relevant lines with file:L<start>-L<end> coordinates in 1 turn instead of many read_file calls.",
                         "inputSchema": {
                             "type": "object",
@@ -159,7 +159,7 @@ pub fn handle_jsonrpc(req: &Value) -> Option<Value> {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(Value::Null);
             let res = match name {
-                "jev_query" => tool_jev_query(&args),
+                "crunch_query" | "jev_query" => tool_jev_query(&args),
                 "code_exec" => tool_code_exec(&args),
                 _ => Err(format!("unknown tool: {name}")),
             };
@@ -514,7 +514,7 @@ pub fn multi_file_query(
     let mode = rerank_label;
     let score_tag = if rerank_label == "BM25+Ettin17M" { "ettin" } else { "jev" };
     let mut out = format!(
-        "jev_query [{mode}] · scanned {scanned_files} file(s) in {}ms · returning {} verbatim match(es):\n",
+        "crunch_query [{mode}] · scanned {scanned_files} file(s) in {}ms · returning {} verbatim match(es):\n",
         started.elapsed().as_millis(),
         final_picks.len()
     );
@@ -727,7 +727,7 @@ mod tests {
             "params": { "protocolVersion": "2024-11-05" }
         }))
         .unwrap();
-        assert_eq!(init["result"]["serverInfo"]["name"], "agy-jev-compact");
+        assert_eq!(init["result"]["serverInfo"]["name"], "tokencrunch");
 
         let list = handle_jsonrpc(&json!({
             "jsonrpc": "2.0",

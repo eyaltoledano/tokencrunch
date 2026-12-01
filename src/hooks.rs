@@ -57,7 +57,7 @@ struct ConversationHookState {
     consecutive_failures: usize,
 }
 
-/// Entrypoint for `agy-jev-compact hook`. Always fails open and outputs valid JSON on stdout.
+/// Entrypoint for `tokencrunch hook`. Always fails open and outputs valid JSON on stdout.
 pub fn run_hook() {
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() || input.trim().is_empty() {
@@ -114,7 +114,7 @@ struct ClaudeHookInput {
     tool_response: Value,
 }
 
-/// Entrypoint for `agy-jev-compact claude-hook` (Claude Code PreToolUse / PostToolUse JSON protocol).
+/// Entrypoint for `tokencrunch claude-hook` (Claude Code PreToolUse / PostToolUse JSON protocol).
 pub fn run_claude_hook() {
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() || input.trim().is_empty() {
@@ -173,7 +173,7 @@ fn handle_claude_pre_tool_use(payload: &ClaudeHookInput, config: &Config) -> Val
                             "hookEventName": "PreToolUse",
                             "permissionDecision": "deny",
                             "permissionDecisionReason": format!(
-                                "agy-jev-compact loop guard: `{}` failed {}x in a row with no edits. Inspect the error or edit code first.",
+                                "tokencrunch loop guard: `{}` failed {}x in a row with no edits. Inspect the error or edit code first.",
                                 norm.chars().take(120).collect::<String>(),
                                 count
                             )
@@ -379,7 +379,7 @@ fn handle_pre_tool_use(payload: &HookInput, config: &Config) -> Value {
 fn normalize_command_for_loop(cmd: &str) -> String {
     let trimmed = cmd.trim();
     // Unwrap our own `... exec ... -- '<orig>'` wrapper when PostToolUse reports rewritten args
-    let inner = if trimmed.contains("agy-jev-compact") {
+    let inner = if trimmed.contains("tokencrunch") || trimmed.contains("agy-jev-compact") {
         if let Some((_, after)) = trimmed.rsplit_once(" -- ") {
             let unq = after.trim();
             if unq.starts_with('\'') && unq.ends_with('\'') && unq.len() >= 2 {
@@ -463,7 +463,7 @@ fn handle_pre_run_command(payload: &HookInput, tc: &HookToolCall, config: &Confi
             return json!({
                 "decision": "deny",
                 "reason": format!(
-                    "agy-jev-compact loop guard: `{}` already failed {}x in a row with no file edits in between. Inspect the error or edit code before retrying.",
+                    "tokencrunch loop guard: `{}` already failed {}x in a row with no file edits in between. Inspect the error or edit code before retrying.",
                     norm.chars().take(120).collect::<String>(),
                     count
                 )
@@ -508,13 +508,13 @@ fn handle_pre_run_command(payload: &HookInput, tc: &HookToolCall, config: &Confi
     };
     let (sandbox_exe, spill_dir) = if !payload.artifact_directory_path.is_empty() {
         let art = PathBuf::from(&payload.artifact_directory_path);
-        let staged = art.join("scratch/bin/agy-jev-compact");
+        let staged = art.join("scratch/bin/tokencrunch");
         let bin = stage_binary_for_sandbox(&exe, &staged).unwrap_or(exe);
         (bin, art.join("scratch/cmd-logs"))
     } else {
-        let staged = PathBuf::from("/tmp/agy-jev-compact-bin/agy-jev-compact");
+        let staged = PathBuf::from("/tmp/tokencrunch-bin/tokencrunch");
         let bin = stage_binary_for_sandbox(&exe, &staged).unwrap_or(exe);
-        (bin, PathBuf::from("/tmp/agy-jev-compact/cmd-logs"))
+        (bin, PathBuf::from("/tmp/tokencrunch/cmd-logs"))
     };
     let spill_file = spill_dir.join(format!("step-{}.log", payload.step_idx));
 
@@ -578,7 +578,7 @@ fn should_skip_cmd_wrap(cmd: &str) -> bool {
         return true;
     }
     // Already wrapped or invoking our own CLI
-    if t.contains("agy-jev-compact") {
+    if t.contains("tokencrunch") || t.contains("agy-jev-compact") {
         return true;
     }
     // Skip heredocs or commands that explicitly bound/format their own output
@@ -821,7 +821,7 @@ fn handle_post_invocation(payload: &HookInput, config: &Config) -> Value {
 
     // 0-token inline user banner (`systemMessage: ""` means the model reads NOTHING extra!)
     let banner = format!(
-        "**agy-jev-compact** · Context reached ~{tok_k}k tokens. Jev scored {} tool calls in {}ms ({pct}% bloat: {} kept verbatim, {} truncated, {} dropped) and saved verbatim anchors to `{}`.\n\nRun in-place without leaving this session:\n```\n{compact_cmd}\n```",
+        "**tokencrunch** · Context reached ~{tok_k}k tokens. Jev scored {} tool calls in {}ms ({pct}% bloat: {} kept verbatim, {} truncated, {} dropped) and saved verbatim anchors to `{}`.\n\nRun in-place without leaving this session:\n```\n{compact_cmd}\n```",
         result.stats.calls,
         result.stats.ms,
         result.stats.kept,
@@ -876,7 +876,7 @@ mod tests {
     #[test]
     fn skips_unsandboxed_and_trivial_commands() {
         assert!(should_skip_cmd_wrap("pwd"));
-        assert!(should_skip_cmd_wrap("agy-jev-compact find a.log foo"));
+        assert!(should_skip_cmd_wrap("tokencrunch find a.log foo"));
         assert!(should_skip_cmd_wrap("cat <<EOF\nhi\nEOF"));
         assert!(!should_skip_cmd_wrap("cargo test --all"));
         assert!(!should_skip_cmd_wrap("git diff HEAD~3"));

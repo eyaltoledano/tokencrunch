@@ -2,7 +2,7 @@
 
 ## O(1) 200k-token monitor & `jev-anchors.md`
 
-Unlike tools that terminate your session or silently overwrite your clipboard, `agy-jev-compact` keeps your session alive and puts you in control:
+Unlike tools that terminate your session or silently overwrite your clipboard, `tokencrunch` keeps your session alive and puts you in control:
 
 1. **O(1) tail-byte scan (`~2.4 ms`):** On `PostInvocation`, the hook seeks directly to the tail of `transcript.jsonl` to read the latest `PLANNER_RESPONSE` token count — constant time whether the transcript is 50 KB or 50 MB.
 2. **Threshold trigger (`compactAtTokens: 200000`):** Once active context crosses 200k tokens (and every `+30k` thereafter), it scores all tool calls using the active scorer (`hybrid` / `local` / `jev`) with:
@@ -13,7 +13,7 @@ Unlike tools that terminate your session or silently overwrite your clipboard, `
 
 ### Running manually
 ```bash
-agy-jev-compact compact <conv-id|transcript.jsonl> --scorer hybrid --anchors-out jev-anchors.md
+tokencrunch compact <conv-id|transcript.jsonl> --scorer hybrid --anchors-out jev-anchors.md
 ```
 
 ## Retry-Loop Breaker
@@ -23,4 +23,4 @@ Coding agents frequently burn 30–50k tokens retrying the exact same failing te
 - Tracks consecutive identical failing commands per session in a lightweight state file.
 - When a command fails **twice in a row** (`loopGuardMaxFailures: 2`) with **zero mutating edits** (`edit_file`, `write_file`, `Edit`, `Write`, `apply_patch`) in between, the 3rd identical attempt is blocked in `PreToolUse` with a crisp message telling the agent to inspect the error or edit code first.
 - Resets immediately as soon as any file is edited or any command succeeds.
-- Configure via `enableLoopGuard` and `loopGuardMaxFailures` in `~/.gemini/config/agy-jev-compact.json`.
+- Configure via `enableLoopGuard` and `loopGuardMaxFailures` in `~/.gemini/config/tokencrunch.json`.

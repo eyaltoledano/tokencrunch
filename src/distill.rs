@@ -121,11 +121,11 @@ pub fn exec_and_distill(
     if raw[..raw.len().min(4096)].contains(&0) {
         let note = match spilled_to {
             Some(ref p) => format!(
-                "[agy-jev-compact: binary output ({}) spilled verbatim to {p}]\n",
+                "[tokencrunch: binary output ({}) spilled verbatim to {p}]\n",
                 format_bytes(raw.len())
             ),
             None => format!(
-                "[agy-jev-compact: binary output ({}) suppressed]\n",
+                "[tokencrunch: binary output ({}) suppressed]\n",
                 format_bytes(raw.len())
             ),
         };
@@ -209,11 +209,11 @@ pub fn distill_stdin(
     if raw[..raw.len().min(4096)].contains(&0) {
         let note = match spilled_to {
             Some(ref p) => format!(
-                "[agy-jev-compact: binary output ({}) spilled verbatim to {p}]\n",
+                "[tokencrunch: binary output ({}) spilled verbatim to {p}]\n",
                 format_bytes(raw.len())
             ),
             None => format!(
-                "[agy-jev-compact: binary output ({}) suppressed]\n",
+                "[tokencrunch: binary output ({}) suppressed]\n",
                 format_bytes(raw.len())
             ),
         };
@@ -823,7 +823,7 @@ fn append_footer(
     };
     let est_tokens_saved = raw_bytes.saturating_sub(out_bytes) / 4;
     let mut footer = format!(
-        "\n[agy-jev-compact: {} → {} ({}% saved, ~{} tok, {} lines",
+        "\n[tokencrunch: {} → {} ({}% saved, ~{} tok, {} lines",
         format_bytes(raw_bytes),
         format_bytes(out_bytes),
         saved_pct,
@@ -841,7 +841,7 @@ fn append_footer(
     }
     footer.push(')');
     if let Some(path) = spill_path {
-        let bin = bin_hint.unwrap_or("agy-jev-compact");
+        let bin = bin_hint.unwrap_or("tokencrunch");
         footer.push_str(&format!(
             " | spill: {path} | search: {bin} find \"{path}\" \"<query>\""
         ));

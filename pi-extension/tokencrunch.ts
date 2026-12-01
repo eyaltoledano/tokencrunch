@@ -1,32 +1,32 @@
 /**
- * agy-jev-compact extension for Pi (pi.dev) & Oh-My-Pi (omp)
+ * tokencrunch extension for Pi (pi.dev) & Oh-My-Pi (omp)
  *
  * Zero external package imports so the exact same file works in both Pi and Oh-My-Pi.
- * Uses the local `agy-jev-compact` Rust binary for:
+ * Uses the local `tokencrunch` Rust binary for:
  *  1. In-place `tool_result` output distillation on bulky bash outputs (>= 4 KB) with verbatim spill logs
  *  2. `tool_call` retry-loop breaker (blocks 3rd identical failing bash call with no edit/write in between)
  *  3. Live `context` pruning before each LLM call (drops stale bulky tool results offline with Ettin-17M once context >= 80k tokens)
- *  4. Native `jev_query` Code Mode tool (BM25 recall + Ettin-17M/Jev semantic rerank across files/logs in 1 turn)
+ *  4. Native `crunch_query` Code Mode tool (BM25 recall + Ettin-17M/Jev semantic rerank across files/logs in 1 turn)
  *
- * Install (Pi):       cp pi-extension/agy-jev-compact.ts ~/.pi/agent/extensions/ && /reload
- * Install (Oh-My-Pi): cp pi-extension/agy-jev-compact.ts ~/.omp/agent/extensions/ && /reload
- * Disable:            PI_JEV_COMPACT=0 or AGY_JEV_DISABLED=1
+ * Install (Pi):       cp pi-extension/tokencrunch.ts ~/.pi/agent/extensions/ && /reload
+ * Install (Oh-My-Pi): cp pi-extension/tokencrunch.ts ~/.omp/agent/extensions/ && /reload
+ * Disable:            PI_TOKENCRUNCH=0 or TOKENCRUNCH_DISABLED=1
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-const BIN = process.env.AGY_JEV_COMPACT_BIN ?? "agy-jev-compact";
-const MIN_BYTES = Number(process.env.AGY_JEV_CMD_MIN_BYTES ?? 4096);
-const MAX_FAIL_RETRIES = Number(process.env.AGY_JEV_LOOP_GUARD_MAX ?? 2);
-const PRUNE_AT_CHARS = Number(process.env.PI_JEV_PRUNE_AT_TOKENS ?? 80_000) * 4;
-const PRUNE_KEEP_RECENT = Number(process.env.PI_JEV_PRUNE_KEEP_RECENT ?? 8);
-const PRUNE_SCORER = process.env.PI_JEV_PRUNE_SCORER ?? "local";
-const SPILL_DIR = join(homedir(), ".pi", "agent", "cache", "agy-jev-compact", "cmd-logs");
+const BIN = process.env.TOKENCRUNCH_BIN ?? "tokencrunch";
+const MIN_BYTES = Number(process.env.TOKENCRUNCH_CMD_MIN_BYTES ?? 4096);
+const MAX_FAIL_RETRIES = Number(process.env.TOKENCRUNCH_LOOP_GUARD_MAX ?? 2);
+const PRUNE_AT_CHARS = Number(process.env.PI_TOKENCRUNCH_PRUNE_AT_TOKENS ?? 80_000) * 4;
+const PRUNE_KEEP_RECENT = Number(process.env.PI_TOKENCRUNCH_PRUNE_KEEP_RECENT ?? 8);
+const PRUNE_SCORER = process.env.PI_TOKENCRUNCH_PRUNE_SCORER ?? "local";
+const SPILL_DIR = join(homedir(), ".pi", "agent", "cache", "tokencrunch", "cmd-logs");
 
 function isEnabled(): boolean {
-  if (process.env.PI_JEV_COMPACT === "0" || process.env.AGY_JEV_DISABLED === "1") {
+  if (process.env.PI_TOKENCRUNCH === "0" || process.env.TOKENCRUNCH_DISABLED === "1") {
     return false;
   }
   return true;
@@ -61,7 +61,7 @@ export default function (pi: any) {
         consecutiveFailures = 0;
         return {
           block: true,
-          reason: `agy-jev-compact loop guard: \`${norm.slice(0, 120)}\` already failed ${count}x in a row with no file edits. Inspect the error or edit code before retrying.`,
+          reason: `tokencrunch loop guard: \`${norm.slice(0, 120)}\` already failed ${count}x in a row with no file edits. Inspect the error or edit code before retrying.`,
         };
       }
       if (event.toolCallId && norm) {
@@ -148,8 +148,8 @@ export default function (pi: any) {
 
   // 4. Native Code Mode tool: BM25 + Ettin-17M/Jev semantic multi-file query
   pi.registerTool({
-    name: "jev_query",
-    label: "Jev Query",
+    name: "crunch_query",
+    label: "Crunch Query",
     description:
       "Code-Mode multi-file/log search: fast local BM25 recall + Jev semantic rerank returning only verbatim matching lines with file:L<start>-L<end> coordinates in 1 turn.",
     parameters: {

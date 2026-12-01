@@ -127,14 +127,19 @@ impl Default for LocalScorerWeights {
 
 impl LocalScorerWeights {
     pub fn weights_path() -> Option<PathBuf> {
-        home_dir().map(|h| h.join(".gemini/config/agy-jev-compact-weights.json"))
+        home_dir().map(|h| h.join(".gemini/config/tokencrunch-weights.json"))
     }
 
     pub fn load() -> Self {
-        if let Some(p) = Self::weights_path() {
-            if let Ok(raw) = fs::read_to_string(p) {
-                if let Ok(w) = serde_json::from_str::<Self>(&raw) {
-                    return w;
+        if let Some(home) = home_dir() {
+            for rel in [
+                ".gemini/config/tokencrunch-weights.json",
+                ".gemini/config/agy-jev-compact-weights.json",
+            ] {
+                if let Ok(raw) = fs::read_to_string(home.join(rel)) {
+                    if let Ok(w) = serde_json::from_str::<Self>(&raw) {
+                        return w;
+                    }
                 }
             }
         }
@@ -359,7 +364,7 @@ pub fn extract_all_features(
         let goal_inp = overlap_ratio(&goal_words, &inp_str);
         let goal_res = overlap_ratio(&goal_words, res_str);
         let log_size = ((c.result_chars as f32 + 1.0).ln() / 12.0).min(1.2);
-        let already_distilled = if res_str.contains("[agy-jev-compact:") {
+        let already_distilled = if res_str.contains("[tokencrunch:") || res_str.contains("[agy-jev-compact:") {
             1.0
         } else {
             0.0
@@ -406,7 +411,7 @@ pub fn samples_path() -> PathBuf {
 }
 
 /// Logs numeric-only feature vectors + Jev teacher labels (zero raw code/text stored)
-/// so `agy-jev-compact train` can calibrate the local scorer to your real sessions.
+/// so `tokencrunch train` can calibrate the local scorer to your real sessions.
 pub fn record_distill_samples(samples: &[DistillSample]) {
     if samples.is_empty() {
         return;

@@ -164,7 +164,7 @@ pub fn pull_model(progress: bool) -> Result<ModelStatus, String> {
         }
         let resp = agent
             .get(&url)
-            .set("User-Agent", "agy-jev-compact")
+            .set("User-Agent", "tokencrunch")
             .call()
             .map_err(|e| format!("download {url}: {e}"))?;
 
@@ -382,7 +382,7 @@ impl LocalReranker {
         let dir = model_dir();
         if !status().installed {
             return Err(format!(
-                "local model {} not installed (run `agy-jev-compact model pull`)",
+                "local model {} not installed (run `tokencrunch model pull`)",
                 MODEL_REPO
             ));
         }
@@ -404,7 +404,7 @@ impl LocalReranker {
             .unwrap_or(4);
 
         let env = ort::init()
-            .with_name("agy-jev-compact")
+            .with_name("tokencrunch")
             .build()
             .map_err(|e| format!("ort init: {e}"))?;
 

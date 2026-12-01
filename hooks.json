@@ -1,5 +1,5 @@
 {
-  "jev-compact": {
+  "tokencrunch": {
     "enabled": true,
     "PreToolUse": [
       {
@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "./scripts/agy-jev-compact hook",
+            "command": "./scripts/tokencrunch hook",
             "timeout": 10
           }
         ]
@@ -19,7 +19,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "./scripts/agy-jev-compact hook",
+            "command": "./scripts/tokencrunch hook",
             "timeout": 5
           }
         ]
@@ -28,7 +28,7 @@
     "PostInvocation": [
       {
         "type": "command",
-        "command": "./scripts/agy-jev-compact hook",
+        "command": "./scripts/tokencrunch hook",
         "timeout": 20
       }
     ]

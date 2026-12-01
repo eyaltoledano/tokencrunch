@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "agy-jev-compact codex-hook",
+            "command": "tokencrunch codex-hook",
             "timeout": 10
           }
         ]
@@ -18,7 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "agy-jev-compact codex-hook",
+            "command": "tokencrunch codex-hook",
             "timeout": 5
           }
         ]

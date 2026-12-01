@@ -1072,7 +1072,12 @@ pub fn find_in_log_with_jev(
 
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
-    let recall_k = if jev_asker.is_some() { top_k.max(20) } else { top_k };
+    let use_local_onnx = jev_asker.is_none() && crate::rerank::is_available();
+    let recall_k = if jev_asker.is_some() || use_local_onnx {
+        top_k.max(20)
+    } else {
+        top_k
+    };
     let mut recalled: Vec<(usize, f64)> = Vec::new();
     for (idx, score) in scored {
         let w = &candidates[idx];
@@ -1095,9 +1100,11 @@ pub fn find_in_log_with_jev(
         ));
     }
 
-    // Optional Jev semantic rerank over recalled BM25 windows
+    // Optional Jev (or local Ettin-17M ONNX offline) semantic rerank over recalled BM25 windows
     let mut final_picks: Vec<(usize, f64, Option<f64>)> = Vec::new();
+    let mut rerank_label = "BM25";
     if let Some(asker) = jev_asker {
+        rerank_label = "BM25+Jev";
         let mut snippets = Vec::with_capacity(recalled.len());
         let mut questions: JevQuestions = BTreeMap::new();
         for (rank, &(idx, bm25)) in recalled.iter().enumerate() {
@@ -1152,19 +1159,48 @@ pub fn find_in_log_with_jev(
                 }
             }
         }
+    } else if use_local_onnx && recalled.len() > 1 {
+        let docs: Vec<String> = recalled
+            .iter()
+            .map(|&(idx, _)| {
+                let w = &candidates[idx];
+                line_slices[w.start..w.end]
+                    .iter()
+                    .map(|b| strip_ansi_and_cr(&String::from_utf8_lossy(b)).into_owned())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .chars()
+                    .take(900)
+                    .collect()
+            })
+            .collect();
+        if let Some(probs) = crate::rerank::score_docs_if_available(query, &docs) {
+            rerank_label = "BM25+Ettin17M";
+            let mut reranked: Vec<(usize, f64, f64)> = recalled
+                .iter()
+                .zip(probs)
+                .map(|(&(idx, bm25), prob)| (idx, bm25, prob))
+                .collect();
+            reranked.sort_by(|a, b| {
+                b.2.partial_cmp(&a.2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+            });
+            for (idx, bm25, prob) in reranked.into_iter().take(top_k) {
+                final_picks.push((idx, bm25, Some(prob)));
+            }
+        }
     }
 
     if final_picks.is_empty() {
+        rerank_label = "BM25";
         for (idx, bm25) in recalled.into_iter().take(top_k) {
             final_picks.push((idx, bm25, None));
         }
     }
 
-    let mode = if final_picks.first().and_then(|x| x.2).is_some() {
-        "BM25+Jev"
-    } else {
-        "BM25"
-    };
+    let mode = rerank_label;
+    let score_tag = if rerank_label == "BM25+Ettin17M" { "ettin" } else { "jev" };
     let mut out = format!(
         "Top {} match(es) [{mode}] for \"{}\" in {} ({num_lines} lines):\n",
         final_picks.len(),
@@ -1175,7 +1211,7 @@ pub fn find_in_log_with_jev(
         let w = &candidates[idx];
         match jev_p {
             Some(p) => out.push_str(&format!(
-                "\n── L{}-L{} (jev={:.2}, bm25={:.2}) ──\n",
+                "\n── L{}-L{} ({score_tag}={:.2}, bm25={:.2}) ──\n",
                 w.start + 1,
                 w.end,
                 p,

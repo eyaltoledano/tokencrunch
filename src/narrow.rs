@@ -267,10 +267,11 @@ pub fn suggest_read_range(
         return Ok(Some(local));
     }
 
-    // Semantic path: ask Jev over structural block outline
-    let Some(asker) = asker else {
+    // Semantic path: ask Jev (or local Ettin-17M ONNX offline) over structural block outline
+    let use_local_onnx = asker.is_none() && crate::rerank::is_available();
+    if asker.is_none() && !use_local_onnx {
         return Ok(None);
-    };
+    }
 
     let block_size = BLOCK_LINES.max((total_lines + MAX_BLOCKS_FOR_JEV - 1) / MAX_BLOCKS_FOR_JEV);
 
@@ -313,42 +314,56 @@ pub fn suggest_read_range(
         start = end;
     }
 
-    let outline_json: Vec<_> = blocks
-        .iter()
-        .map(|b| {
-            json!({
-                "id": b.id,
-                "lines": format!("{}-{}", b.start_line, b.end_line),
-                "outline": b.summary,
-            })
-        })
-        .collect();
-
-    let state = json!({
-        "context": "A coding assistant is about to read a large file without specifying line bounds. Given the user's current task and the file's block outline, decide which blocks actually need to be read right now. If the task requires understanding the whole file, answer true for all blocks.",
-        "file": path.display().to_string(),
-        "total_lines": total_lines,
-        "task": task.chars().take(600).collect::<String>(),
-        "blocks": outline_json,
-    });
-
-    let mut questions: JevQuestions = BTreeMap::new();
-    for b in &blocks {
-        questions.insert(
-            b.id.clone(),
-            NoulQuestion::new(format!(
-                "Block {} (lines {}-{}) needs to be read for the user's current task",
-                b.id, b.start_line, b.end_line
-            )),
-        );
-    }
-
-    let resp = asker.ask(&state, &questions)?;
     let mut kept_indices: Vec<usize> = Vec::new();
-    for (idx, b) in blocks.iter().enumerate() {
-        if let Ok(prob) = noul_answer(&resp.answers, &b.id) {
-            if prob >= keep_threshold {
-                kept_indices.push(idx);
+    if let Some(asker) = asker {
+        let outline_json: Vec<_> = blocks
+            .iter()
+            .map(|b| {
+                json!({
+                    "id": b.id,
+                    "lines": format!("{}-{}", b.start_line, b.end_line),
+                    "outline": b.summary,
+                })
+            })
+            .collect();
+
+        let state = json!({
+            "context": "A coding assistant is about to read a large file without specifying line bounds. Given the user's current task and the file's block outline, decide which blocks actually need to be read right now. If the task requires understanding the whole file, answer true for all blocks.",
+            "file": path.display().to_string(),
+            "total_lines": total_lines,
+            "task": task.chars().take(600).collect::<String>(),
+            "blocks": outline_json,
+        });
+
+        let mut questions: JevQuestions = BTreeMap::new();
+        for b in &blocks {
+            questions.insert(
+                b.id.clone(),
+                NoulQuestion::new(format!(
+                    "Block {} (lines {}-{}) needs to be read for the user's current task",
+                    b.id, b.start_line, b.end_line
+                )),
+            );
+        }
+
+        let resp = asker.ask(&state, &questions)?;
+        for (idx, b) in blocks.iter().enumerate() {
+            if let Ok(prob) = noul_answer(&resp.answers, &b.id) {
+                if prob >= keep_threshold {
+                    kept_indices.push(idx);
+                }
+            }
+        }
+    } else if use_local_onnx {
+        let docs: Vec<String> = blocks
+            .iter()
+            .map(|b| format!("{} L{}-L{}: {}", path.display(), b.start_line, b.end_line, b.summary))
+            .collect();
+        if let Some(probs) = crate::rerank::score_docs_if_available(task, &docs) {
+            for (idx, prob) in probs.into_iter().enumerate() {
+                if prob >= keep_threshold {
+                    kept_indices.push(idx);
+                }
             }
         }
     }

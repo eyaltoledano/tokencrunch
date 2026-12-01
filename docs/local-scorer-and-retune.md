@@ -1,53 +1,56 @@
-# 128B Local Scorer, Hybrid Cascade & `xray --retune`
+# Local Ettin-17M ONNX Reranker, 128B Scorer & Open Decision Models
 
-Calling a remote model on every single tool call during compaction adds latency and API spend — even for obvious calls like a superseded `read_file` from 200 turns ago or an active unresolved compiler error from 2 turns ago.
+`agy-jev-compact` avoids paying remote API latency or cost on obvious decisions by offering a **3-tier decision ladder** — from a 128-byte in-binary linear model up to a 17M-parameter ModernBERT cross-encoder running in-process via static ONNX Runtime, and optional self-hosted open Jev-style servers or TypeSafe Jev cloud.
 
-`agy-jev-compact` includes a **128-byte (32 × `f32`) logistic scorer** baked directly into the Rust binary. It runs in **`< 0.05 ms` per call** with zero allocations, zero ML runtime, and zero network calls.
+## The 3-tier decision ladder
 
-## The 16 engineered features
+| Tier | Model | Footprint | Speed (M4 Max) | Best for |
+| --- | --- | --- | --- | --- |
+| **Tier 0 — Structural** | Built-in 128B logistic model (16 features) | 128 bytes | `< 0.1 ms` | Zero-download baseline, hard structural guards (`unresolved_error`, `superseded_read`) |
+| **Tier 1 — In-Process Semantic** | **`cross-encoder/ettin-reranker-17m-v1`** (INT8 ONNX, Apache-2.0) | ~21 MB cached (`model pull`), zero server | **6 ms / 4 pairs**, **~1.26 s / 131 calls** | Default **100% offline** compaction (**94.5% agreement with Jev, 0 false drops, 77% char reduction**), offline `read_file` narrowing, offline `find`, offline `jev_query` |
+| **Tier 2 — Remote / Self-Hosted** | **TypeSafe Jev** (`jev-latest`) or self-hosted open decision server via `baseUrl` | External API or local GPU server | ~300–400 ms / session | Highest precision on nuanced multi-step agent state (`hybrid` or `jev` mode) |
 
-Two linear heads (`w_call` for keeping the call, `w_result` for keeping its verbatim output) score every tool call on 16 signals extracted in a single linear pass:
+## Tier 1: `cross-encoder/ettin-reranker-17m-v1` (INT8 ONNX)
 
-| # | Feature | Signal |
-| --- | --- | --- |
-| 0 | `bias` | Base keep/drop prior |
-| 1 | `recency` | Normalized position in conversation (`0.0` oldest → `1.0` newest) |
-| 2 | `is_error` | Tool call returned an error |
-| 3 | `is_unresolved_error` | Command error with no later passing command |
-| 4 | `is_resolved_error` | Command error superseded by a later passing command |
-| 5 | `is_superseded_read` | File was read or edited again later in the session |
-| 6–9 | `is_mutating/read/cmd/search_tool` | Tool category indicators |
-| 10 | `path_active` | File path appears in recent messages or active goal |
-| 11–12 | `goal_input_overlap`, `goal_result_overlap` | Keyword overlap with the user's active goal |
-| 13 | `log_result_size` | `ln(result_chars + 1) / 12` (penalizes stale giant dumps) |
-| 14 | `already_distilled` | Output was already distilled by Move 1 |
-| 15 | `is_early_anchor` | Early non-superseded context in the first 15% of the session |
+`ettin-reranker-17m-v1` is a 17M-parameter **ModernBERT** cross-encoder distilled from `mixedbread-ai/mxbai-rerank-large-v2` (1.5B) under Apache-2.0. Unlike legacy 2019 BERT/TinyBERT models, ModernBERT was trained on code + technical text with a modern BPE tokenizer and long context.
 
-## Three scoring modes (`--scorer` / `scorerMode`)
+### Setup & Benchmarking
+```bash
+agy-jev-compact model pull                      # downloads ~21 MB (arch-specific INT8 ONNX + tokenizer + 265 KB head)
+agy-jev-compact model status                    # inspect cache path, variant (arm64 vs avx2), and size
+agy-jev-compact model bench                     # 4-pair sanity check (~6 ms)
+agy-jev-compact model bench <conv-id|path>      # head-to-head comparison vs Jev on a real session
+agy-jev-compact model remove                    # delete cached weights
+```
 
-| Mode | Behavior | Speed & cost |
-| --- | --- | --- |
-| `hybrid` *(default)* | Confident local predictions (`p <= 0.25` drop or `p >= 0.75` keep) stay local (`0 ms`, `$0`); only ambiguous calls (`0.25 < p < 0.75`) are batched to Jev. | Cuts Jev API calls **~38–80%** while preserving Jev accuracy on edge cases |
-| `local` | 100% offline using built-in or retuned 128B weights. | **~33 ms** on 300+ calls, **$0**, no API key needed |
-| `jev` | Sends all unpinned calls to TypeSafe Jev (`jev-latest`). | Maximum semantic precision; logs distillation samples for `train` |
+### How Ettin-17M integrates everywhere
+- **Compaction (`--scorer local` / `hybrid`):** Scores `(goal, tool_call)` in mini-batches and fuses semantic probability with structural safety rules (never drops unresolved compiler/test errors; aggressively damps superseded reads and resolved errors).
+- **Move 2 `read_file` narrowing:** When the `<1 ms` exact-symbol fast path misses and no Jev key is set, scores file block outlines locally with Ettin-17M.
+- **`find` & Code Mode `jev_query`:** When offline (`--no-jev` or no API key), automatically reranks top BM25 windows with Ettin-17M (`[BM25+Ettin17M]`, e.g. `245 ms` across 14 Rust files).
+- **Minimal binary option:** Build without ONNX Runtime via `cargo build --release --no-default-features` (~2.5 MB binary, falls back to 128B + Jev).
 
-## Auditing & retuning with `xray --retune`
+## Tier 2: Self-Hosted Open Jev-Style Models (`baseUrl`)
 
-During any `hybrid` or `jev` pass, `agy-jev-compact` logs **numeric-only** `(features, jev_call, jev_result)` pairs (zero raw code or prompt text) to its local distill log. You don't have to wait passively for compactions — `xray --retune` audits your real sessions and retunes the local weights on demand:
+If you have a local GPU or Apple Silicon box with headroom and want a heavier open-weights decision model (calibrated yes/no probabilities against a natural-language rule, closer to Jev's full interface), `agy-jev-compact` supports any Jev-compatible HTTP endpoint via `"baseUrl"` in `~/.gemini/config/agy-jev-compact.json` (or `AGY_JEV_BASE_URL`):
+
+- **Laya (322M–421M, Apache-2.0):** Compact open Jev-style decision model supporting yes/no probability, Choice, and Score queries (`pip install laya`).
+- **IVE-4B & Ivonnet-0.8B (Apache-2.0):** Open-weights Jev-style decision and reranking models with inference server.
+- **Qwen3-Reranker (0.6B / 4B / 8B, Apache-2.0):** Strong open reranker family if you wrap it behind a Jev-compatible `/v1/systemone` adapter.
+
+## Tier 0: 128B Structural Scorer & `xray --retune`
+
+The 16 structural features (`recency`, `is_error`, `is_unresolved_error`, `is_resolved_error`, `is_superseded_read`, tool type, `path_active`, `goal_input_overlap`, `goal_result_overlap`, `log_result_size`, `already_distilled`, `is_early_anchor`) always run alongside Ettin-17M or standalone when no ONNX model is pulled.
 
 ```bash
-# Audit one session (shows bloat + Local vs Jev false drops/keeps) and retune
+# Audit Local vs Jev disagreements (false drops shown first) and retune 128B weights
 agy-jev-compact xray <conv-id|transcript.jsonl> --retune
-
-# Harvest recent Antigravity, Claude Code, Codex, and Pi transcripts & retune right now
 agy-jev-compact xray --retune --all --sessions 8
 
-# Standalone retrain from accumulated samples, or reset back to built-in 128B defaults
+# Standalone retrain or reset to built-in 128B defaults
 agy-jev-compact train
 agy-jev-compact train --reset
 ```
 
-## Two safety rails against bad weights
-
-1. **Class-balance guard:** Automatic saving requires at least **10 kept (`>= 0.5`) AND 10 dropped (`< 0.5`)** examples for both `keepCall` and `keepResult`. A single all-drop session can never collapse the model into "drop everything" (override explicitly with `--force`).
-2. **Asymmetric false-drop loss (2.5×) + held-out gate:** Dropping a call Jev wanted to keep is penalized **2.5×** harder than keeping an extra call Jev dropped. Weights are written to `~/.gemini/config/agy-jev-compact-weights.json` **only** when held-out (chronological 80/20 split) Brier score improves without regressing false-drop rate.
+### Safety rails on `train`
+1. **Class-balance guard:** Requires `>= 10` kept (`>= 0.5`) AND `>= 10` dropped (`< 0.5`) examples for both `keepCall` and `keepResult` before overwriting weights (override with `--force`).
+2. **2.5× asymmetric false-drop loss + held-out gate:** Dropping a call Jev kept is penalized 2.5× harder than keeping an extra call; weights save to `~/.gemini/config/agy-jev-compact-weights.json` only if chronological 80/20 held-out Brier improves without regressing false-drop rate.

@@ -911,12 +911,57 @@ pub fn compact_with_mode(
         let features = extract_all_features(messages, &calls, &options.goal);
         let weights = LocalScorerWeights::load();
 
+        // If Ettin-17M INT8 ONNX is installed and we're in Local or Hybrid mode,
+        // compute true semantic cross-encoder scores for all unpinned calls in one batch.
+        let ettin_scores: Option<HashMap<String, f64>> =
+            if matches!(effective_mode, ScorerMode::Local | ScorerMode::Hybrid)
+                && crate::rerank::is_available()
+            {
+                let goal = if options.goal.is_empty() {
+                    goal_from_messages(messages)
+                } else {
+                    options.goal.clone()
+                };
+                let docs: Vec<String> = candidates
+                    .iter()
+                    .map(|c| {
+                        let inp = serde_json::to_string(&c.input).unwrap_or_default();
+                        let preview: String = inp.chars().take(240).collect();
+                        format!("{} {}", c.tool, preview)
+                    })
+                    .collect();
+                crate::rerank::score_docs_if_available(&goal, &docs).map(|probs| {
+                    candidates
+                        .iter()
+                        .zip(probs)
+                        .map(|(c, p)| (c.id.clone(), p))
+                        .collect()
+                })
+            } else {
+                None
+            };
+
+        let local_predict = |c: &ToolCall| -> Option<(f64, f64)> {
+            let x = features.get(&c.id)?;
+            let base = weights.predict(x);
+            if let Some(ref emap) = ettin_scores {
+                if let Some(&p_sem) = emap.get(&c.id) {
+                    return Some(crate::rerank::fuse_semantic_and_structural(p_sem, x, base));
+                }
+            }
+            Some(base)
+        };
+
         let jev_candidates: Vec<ToolCall> = match effective_mode {
             ScorerMode::Local => {
-                state_stage = "local-model".to_string();
+                state_stage = if ettin_scores.is_some() {
+                    "ettin-17m-local".to_string()
+                } else {
+                    "local-model".to_string()
+                };
                 for c in &candidates {
-                    if let Some(x) = features.get(&c.id) {
-                        answers.insert(c.id.clone(), weights.predict(x));
+                    if let Some(pred) = local_predict(c) {
+                        answers.insert(c.id.clone(), pred);
                         local_resolved += 1;
                     }
                 }
@@ -925,8 +970,7 @@ pub fn compact_with_mode(
             ScorerMode::Hybrid => {
                 let mut uncertain = Vec::new();
                 for c in &candidates {
-                    if let Some(x) = features.get(&c.id) {
-                        let (pc, pr) = weights.predict(x);
+                    if let Some((pc, pr)) = local_predict(c) {
                         let confident_drop = pc < 0.25 && pr < 0.25;
                         let confident_keep = pr > 0.75;
                         let confident_trunc = pc > 0.75 && pr < 0.25;
@@ -941,7 +985,11 @@ pub fn compact_with_mode(
                     }
                 }
                 if uncertain.is_empty() {
-                    state_stage = "local-confident".to_string();
+                    state_stage = if ettin_scores.is_some() {
+                        "ettin-17m-confident".to_string()
+                    } else {
+                        "local-confident".to_string()
+                    };
                 }
                 uncertain
             }

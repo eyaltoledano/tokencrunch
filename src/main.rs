@@ -7,6 +7,7 @@ mod jev;
 mod mcp;
 mod metrics;
 mod narrow;
+mod rerank;
 mod scorer;
 mod transcript;
 mod xray;
@@ -60,6 +61,7 @@ fn main() -> ExitCode {
         "enable" => run_toggle(&args[1..], true),
         "disable" => run_toggle(&args[1..], false),
         "train" => run_train(&args[1..]),
+        "model" => run_model(&args[1..]),
         "init" => run_init(&args[1..]),
         "doctor" => run_doctor(),
         "version" | "--version" | "-V" => {
@@ -869,6 +871,235 @@ fn run_train(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_model(args: &[String]) -> ExitCode {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    match sub {
+        "status" => {
+            let st = rerank::status();
+            println!("Local ONNX reranker: {}", st.repo);
+            println!("  compiled_in:  {}", st.compiled_in);
+            println!("  installed:    {}", st.installed);
+            println!("  onnx_variant: {}", st.onnx_variant);
+            println!("  cache_dir:    {}", st.dir.display());
+            println!("  size_on_disk: {:.2} MB", st.total_bytes as f64 / 1e6);
+            if !st.missing_files.is_empty() {
+                println!("  missing:      {}", st.missing_files.join(", "));
+                println!("  install via:  agy-jev-compact model pull");
+            }
+            ExitCode::SUCCESS
+        }
+        "pull" => {
+            println!("Pulling {} ({})...", rerank::MODEL_REPO, rerank::onnx_remote_path());
+            match rerank::pull_model(true) {
+                Ok(st) => {
+                    println!(
+                        "Ready: {} ({:.2} MB) at {}",
+                        st.repo,
+                        st.total_bytes as f64 / 1e6,
+                        st.dir.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("model pull failed: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "remove" | "rm" => match rerank::remove_model() {
+            Ok(true) => {
+                println!("Removed cached local model at {}", rerank::model_dir().display());
+                ExitCode::SUCCESS
+            }
+            Ok(false) => {
+                println!("No cached local model found.");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("model remove failed: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "bench" => {
+            let mut rr = match rerank::LocalReranker::load() {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+            };
+            // Quick sanity test if no transcript specified
+            if args.len() < 2 {
+                let query = "Fix NaN crash in src/solver.rs pressure projection step";
+                let docs = vec![
+                    "read_file src/solver.rs -> fn project_pressure() { if val.is_nan() { panic!(); } }".to_string(),
+                    "run_command cargo test solver -> FAILED: thread panicked at src/solver.rs:142 NaN".to_string(),
+                    "read_file README.md -> # Applied Manifold installation instructions and license".to_string(),
+                    "run_command ls -la -> Cargo.toml src/ README.md assets/".to_string(),
+                ];
+                let t0 = std::time::Instant::now();
+                match rr.score_pairs_detailed(query, &docs) {
+                    Ok(scores) => {
+                        println!(
+                            "Ettin-17M local reranker sanity bench ({} pairs in {}ms):",
+                            docs.len(),
+                            t0.elapsed().as_millis()
+                        );
+                        for ((raw, prob), d) in scores.iter().zip(docs.iter()) {
+                            println!("  raw={:>6.2}  prob={:.3}  {}", raw, prob, d);
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("bench failed: {e}");
+                        ExitCode::from(1)
+                    }
+                }
+            } else {
+                let target = &args[1];
+                let path = match resolve_transcript_path(target) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let (messages, detected) = match parse_any_transcript(&path, TranscriptFormat::Auto, None) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("parse error: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let opts = CompactOptions::default();
+                let calls = compact::collect_tool_calls(&messages, opts.preserve_recent_messages);
+                let goal = compact::goal_from_messages(&messages);
+                let unpinned: Vec<_> = calls.iter().filter(|c| !c.pinned).collect();
+                let docs: Vec<String> = unpinned
+                    .iter()
+                    .map(|c| {
+                        let inp = serde_json::to_string(&c.input).unwrap_or_default();
+                        let preview: String = inp.chars().take(240).collect();
+                        format!("{} {}", c.tool, preview)
+                    })
+                    .collect();
+
+                let (ettin_probs, ettin_ms) = match rr.score_pairs_timed(&goal, &docs) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("ettin score failed: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                println!(
+                    "Ettin-17M vs Jev bench ([{:?}] {} unpinned calls):",
+                    detected,
+                    unpinned.len()
+                );
+                println!(
+                    "  Ettin-17M: {}ms ({:.2} ms/call) | min={:.3} max={:.3} >=0.5: {}",
+                    ettin_ms,
+                    ettin_ms as f64 / unpinned.len().max(1) as f64,
+                    ettin_probs.iter().cloned().fold(f64::INFINITY, f64::min),
+                    ettin_probs.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+                    ettin_probs.iter().filter(|&&p| p >= 0.5).count(),
+                );
+
+                // Compare against Jev if key is present
+                let cwd = env::current_dir().ok();
+                let cfg = Config::load(cwd.as_deref());
+                if let Some(api_key) = cfg.api_key {
+                    let jev = JevClient::new(api_key, Some(cfg.model), Some(cfg.base_url));
+                    if let Ok(comp) = compact_with_mode(&messages, Some(&jev), &opts, ScorerMode::Jev) {
+                        let mut jev_map = std::collections::HashMap::new();
+                        for d in &comp.decisions {
+                            if d.reason != compact::CallReason::Pinned {
+                                jev_map.insert(d.id.clone(), d.keep_call);
+                            }
+                        }
+                        let mut pairs = Vec::new();
+                        let mut agree = 0usize;
+                        let mut fd = 0usize;
+                        let mut fk = 0usize;
+                        for (c, &ep) in unpinned.iter().zip(ettin_probs.iter()) {
+                            if let Some(&jp) = jev_map.get(&c.id) {
+                                pairs.push((ep, jp));
+                                let ek = ep >= 0.5;
+                                let jk = jp >= 0.5;
+                                if ek == jk {
+                                    agree += 1;
+                                } else if !ek && jk {
+                                    fd += 1;
+                                } else {
+                                    fk += 1;
+                                }
+                            }
+                        }
+                        let n = pairs.len().max(1);
+                        println!(
+                            "  Jev API:   {}ms ({} req) | agreement={:.1}% (FD:{}, FK:{}) | spearman={:.3}",
+                            comp.stats.ms,
+                            comp.stats.requests,
+                            agree as f64 * 100.0 / n as f64,
+                            fd,
+                            fk,
+                            spearman_corr(&pairs)
+                        );
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+        }
+        other => {
+            eprintln!("unknown model subcommand: {other} (use status | pull | remove | bench)");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn spearman_corr(pairs: &[(f64, f64)]) -> f64 {
+    let n = pairs.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let rank_vec = |vals: &[f64]| -> Vec<f64> {
+        let mut idx: Vec<usize> = (0..vals.len()).collect();
+        idx.sort_by(|&a, &b| vals[a].partial_cmp(&vals[b]).unwrap_or(std::cmp::Ordering::Equal));
+        let mut ranks = vec![0.0; vals.len()];
+        let mut i = 0;
+        while i < vals.len() {
+            let mut j = i;
+            while j + 1 < vals.len() && (vals[idx[j + 1]] - vals[idx[i]]).abs() < 1e-12 {
+                j += 1;
+            }
+            let avg_rank = (i + j) as f64 / 2.0 + 1.0;
+            for k in i..=j {
+                ranks[idx[k]] = avg_rank;
+            }
+            i = j + 1;
+        }
+        ranks
+    };
+    let xs: Vec<f64> = pairs.iter().map(|p| p.0).collect();
+    let ys: Vec<f64> = pairs.iter().map(|p| p.1).collect();
+    let rx = rank_vec(&xs);
+    let ry = rank_vec(&ys);
+    let mx = rx.iter().sum::<f64>() / n as f64;
+    let my = ry.iter().sum::<f64>() / n as f64;
+    let mut num = 0.0;
+    let mut dx2 = 0.0;
+    let mut dy2 = 0.0;
+    for i in 0..n {
+        let a = rx[i] - mx;
+        let b = ry[i] - my;
+        num += a * b;
+        dx2 += a * a;
+        dy2 += b * b;
+    }
+    let denom = (dx2 * dy2).sqrt();
+    if denom > 0.0 { num / denom } else { 0.0 }
+}
+
 fn run_doctor() -> ExitCode {
     let cwd = env::current_dir().ok();
     let cfg = Config::load(cwd.as_deref());
@@ -896,6 +1127,18 @@ fn run_doctor() -> ExitCode {
             format!("distilled from {} Jev samples", weights.trained_samples)
         } else {
             "built-in 128B defaults".to_string()
+        }
+    );
+    let st = rerank::status();
+    println!(
+        "  local_onnx:      {} ({})",
+        st.repo,
+        if st.installed {
+            format!("installed, {:.1} MB", st.total_bytes as f64 / 1e6)
+        } else if st.compiled_in {
+            "not downloaded (run `agy-jev-compact model pull`)".to_string()
+        } else {
+            "disabled at compile time".to_string()
         }
     );
     println!(
@@ -947,6 +1190,7 @@ fn print_help() {
            agy-jev-compact xray --retune --all [--sessions N]        Harvest recent agy/claude/codex/pi sessions & retune 128B weights\n\
            agy-jev-compact enable|disable [conv-id]                  Toggle hooks for a single conversation\n\
            agy-jev-compact train [--force] [--reset]                 Distill logged Jev scores into local 128B weights (or reset)\n\
+           agy-jev-compact model status|pull|remove|bench [conv-id]  Manage & benchmark local Ettin-17M INT8 ONNX cross-encoder\n\
            agy-jev-compact init [--api-key KEY] [--no-install]       Interactive setup & plugin install wizard\n\
            agy-jev-compact doctor                                    Verify binary, shell, key discovery, and config\n"
     );

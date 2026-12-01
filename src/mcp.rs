@@ -397,7 +397,8 @@ pub fn multi_file_query(
         .collect();
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
-    let recall_k = if jev_asker.is_some() {
+    let use_local_onnx = jev_asker.is_none() && crate::rerank::is_available();
+    let recall_k = if jev_asker.is_some() || use_local_onnx {
         top_k.max(20)
     } else {
         top_k
@@ -418,7 +419,9 @@ pub fn multi_file_query(
     }
 
     let mut final_picks: Vec<(usize, f64, Option<f64>)> = Vec::new();
+    let mut rerank_label = "BM25";
     if let Some(asker) = jev_asker {
+        rerank_label = "BM25+Jev";
         let mut snippets = Vec::with_capacity(recalled.len());
         let mut questions: JevQuestions = BTreeMap::new();
         for (rank, &(idx, bm25)) in recalled.iter().enumerate() {
@@ -469,19 +472,47 @@ pub fn multi_file_query(
                 }
             }
         }
+    } else if use_local_onnx && recalled.len() > 1 {
+        let docs: Vec<String> = recalled
+            .iter()
+            .map(|&(idx, _)| {
+                let w = &all_windows[idx];
+                format!(
+                    "{}:L{}-L{}\n{}",
+                    w.file.display(),
+                    w.start_line,
+                    w.end_line,
+                    w.text.chars().take(900).collect::<String>()
+                )
+            })
+            .collect();
+        if let Some(probs) = crate::rerank::score_docs_if_available(question, &docs) {
+            rerank_label = "BM25+Ettin17M";
+            let mut reranked: Vec<(usize, f64, f64)> = recalled
+                .iter()
+                .zip(probs)
+                .map(|(&(idx, bm25), p)| (idx, bm25, p))
+                .collect();
+            reranked.sort_by(|a, b| {
+                b.2.partial_cmp(&a.2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+            });
+            for (idx, bm25, p) in reranked.into_iter().take(top_k) {
+                final_picks.push((idx, bm25, Some(p)));
+            }
+        }
     }
 
     if final_picks.is_empty() {
+        rerank_label = "BM25";
         for (idx, bm25) in recalled.into_iter().take(top_k) {
             final_picks.push((idx, bm25, None));
         }
     }
 
-    let mode = if final_picks.first().and_then(|x| x.2).is_some() {
-        "BM25+Jev"
-    } else {
-        "BM25"
-    };
+    let mode = rerank_label;
+    let score_tag = if rerank_label == "BM25+Ettin17M" { "ettin" } else { "jev" };
     let mut out = format!(
         "jev_query [{mode}] · scanned {scanned_files} file(s) in {}ms · returning {} verbatim match(es):\n",
         started.elapsed().as_millis(),
@@ -491,7 +522,7 @@ pub fn multi_file_query(
         let w = &all_windows[idx];
         match jev_p {
             Some(p) => out.push_str(&format!(
-                "\n── {}:L{}-L{} (jev={:.2}, bm25={:.2}) ──\n",
+                "\n── {}:L{}-L{} ({score_tag}={:.2}, bm25={:.2}) ──\n",
                 w.file.display(),
                 w.start_line,
                 w.end_line,

@@ -22,7 +22,7 @@ use std::process::{Command, ExitCode};
 use crate::anchors::write_anchors_artifact;
 use crate::compact::{compact_with_mode, CompactOptions};
 use crate::config::Config;
-use crate::distill::{distill_stdin, exec_and_distill, find_in_log_with_jev};
+use crate::distill::{distill_stdin, exec_and_distill_with_agent, find_in_log_with_jev};
 use crate::jev::JevClient;
 use crate::scorer::{LocalScorerWeights, ScorerMode};
 use crate::transcript::{
@@ -103,6 +103,7 @@ fn run_exec(args: &[String]) -> ExitCode {
     let mut spill: Option<PathBuf> = None;
     let mut min_bytes: usize = 4096;
     let mut conv_id: Option<String> = None;
+    let mut agent_id: Option<String> = None;
     let mut i = 0;
     let mut cmd_parts: Vec<String> = Vec::new();
 
@@ -128,6 +129,12 @@ fn run_exec(args: &[String]) -> ExitCode {
                     conv_id = Some(args[i].clone());
                 }
             }
+            "--agent" => {
+                i += 1;
+                if i < args.len() {
+                    agent_id = Some(args[i].clone());
+                }
+            }
             "--" => {
                 cmd_parts.extend_from_slice(&args[i + 1..]);
                 break;
@@ -141,7 +148,7 @@ fn run_exec(args: &[String]) -> ExitCode {
 
     if cmd_parts.is_empty() {
         eprintln!(
-            "usage: tokencrunch exec [--spill <path>] [--min-bytes <n>] [--conv <id>] -- <command>"
+            "usage: tokencrunch exec [--spill <path>] [--min-bytes <n>] [--conv <id>] [--agent <id>] -- <command>"
         );
         return ExitCode::from(2);
     }
@@ -151,7 +158,13 @@ fn run_exec(args: &[String]) -> ExitCode {
         cmd_parts.join(" ")
     };
 
-    match exec_and_distill(&cmd, spill.as_deref(), min_bytes, conv_id.as_deref()) {
+    match exec_and_distill_with_agent(
+        &cmd,
+        spill.as_deref(),
+        min_bytes,
+        conv_id.as_deref(),
+        agent_id.as_deref(),
+    ) {
         Ok(code) => ExitCode::from((code & 0xff) as u8),
         Err(e) => {
             eprintln!("tokencrunch exec error: {e}");
@@ -543,6 +556,7 @@ fn run_status(args: &[String]) -> ExitCode {
 fn run_stats(args: &[String]) -> ExitCode {
     let conv_id = args.first().map(|s| s.as_str()).filter(|s| !s.starts_with('-'));
     let as_json = args.iter().any(|a| a == "--json");
+    let show_by_agent = args.iter().any(|a| a == "--by-agent");
     let m = metrics::summarize(conv_id);
     if as_json {
         println!("{}", serde_json::to_string_pretty(&m).unwrap_or_default());
@@ -567,12 +581,14 @@ fn run_stats(args: &[String]) -> ExitCode {
         "  Move 2 (read narrow): {} read(s) · {} -> {} lines (~{} tok saved)",
         m.read_narrows, m.read_total_lines, m.read_kept_lines, m.read_tokens_saved
     );
-    if m.repeat_reads_blocked > 0 {
-        println!(
-            "  Repeat-read guard:    {} unchanged re-read(s) blocked (~{} tok saved)",
-            m.repeat_reads_blocked, m.repeat_read_tokens_saved
-        );
-    }
+    println!(
+        "  Guards fired:         loop_guard={} | repeat_read_guard={} (~{} tok saved)",
+        m.loop_guards_fired, m.repeat_reads_blocked, m.repeat_read_tokens_saved
+    );
+    println!(
+        "  False-cut signals:    {} (command re-runs or direct spill-log reads after distillation)",
+        m.false_cuts_suspected
+    );
     if m.live_prune_passes > 0 {
         println!(
             "  Live pruning (Pi/Proxy): {} pass(es) (~{} tok saved)",
@@ -584,6 +600,20 @@ fn run_stats(args: &[String]) -> ExitCode {
         "  Total prevented bloat: ~{} tokens saved (~{:.2} full 200k windows · ~${:.2} Sonnet/Pro · ~${:.2} Opus)",
         m.total_tokens_saved, m.est_context_windows_saved, m.est_usd_sonnet, m.est_usd_opus
     );
+    if show_by_agent || m.by_agent.len() > 1 {
+        println!("\n  Per-agent / subagent breakdown:");
+        for (agent, am) in &m.by_agent {
+            println!(
+                "    {:<20} ~{:>7} tok saved | distills={:<4} loop_guards={:<3} repeat_reads={:<3} false_cuts={}",
+                agent,
+                am.total_tokens_saved,
+                am.cmd_distills,
+                am.loop_guards_fired,
+                am.repeat_reads_blocked,
+                am.false_cuts_suspected
+            );
+        }
+    }
     ExitCode::SUCCESS
 }
 
@@ -1323,14 +1353,26 @@ fn run_proxy(args: &[String]) -> ExitCode {
 
 fn run_mode(args: &[String]) -> ExitCode {
     let Some(home) = config::home_dir() else {
-        eprintln!("HOME not set");
+        eprintln!("HOME / USERPROFILE not set");
         return ExitCode::from(1);
     };
-    let cfg_path = home.join(".gemini/config/tokencrunch.json");
-    if args.is_empty() {
+    let write_local = args.iter().any(|a| a == "--local-repo" || a == "--project");
+    let cfg_path = if write_local {
+        env::current_dir()
+            .unwrap_or_else(|_| home.clone())
+            .join(".tokencrunch.json")
+    } else {
+        home.join(".gemini/config/tokencrunch.json")
+    };
+    let positional = args.iter().find(|a| !a.starts_with('-'));
+    if positional.is_none() {
         let cfg = Config::load(None);
         let st = rerank::status();
         println!("Current scorer mode: {}", cfg.scorer_mode);
+        println!(
+            "  preset:          {}",
+            cfg.preset.as_deref().unwrap_or("default")
+        );
         println!(
             "  local Ettin-17M: {}",
             if st.installed { "installed" } else { "not downloaded (run `tokencrunch model pull`)" }
@@ -1339,25 +1381,47 @@ fn run_mode(args: &[String]) -> ExitCode {
             "  TYPESAFE_API_KEY: {}",
             if cfg.api_key.is_some() { "configured" } else { "not set" }
         );
-        println!("Switch with: tokencrunch mode local | hybrid | jev");
+        println!("Switch with: tokencrunch mode local | hybrid | jev | distill-only [--project]");
         return ExitCode::SUCCESS;
     }
 
-    let raw = args[0].to_ascii_lowercase();
+    let raw = positional.unwrap().to_ascii_lowercase();
+    let mut obj: serde_json::Map<String, serde_json::Value> = std::fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    if raw == "distill-only" || raw == "distill_only" || raw == "safe" {
+        obj.insert("preset".to_string(), serde_json::Value::String("distill-only".to_string()));
+        obj.insert("enableCmdDistill".to_string(), serde_json::Value::Bool(true));
+        obj.insert("enableReadNarrow".to_string(), serde_json::Value::Bool(false));
+        obj.insert("enableLoopGuard".to_string(), serde_json::Value::Bool(false));
+        obj.insert("enableRepeatReadGuard".to_string(), serde_json::Value::Bool(false));
+        obj.insert("enableAutoAnchor".to_string(), serde_json::Value::Bool(false));
+        if let Some(parent) = cfg_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&obj).unwrap_or_default(),
+        ) {
+            eprintln!("failed writing {}: {e}", cfg_path.display());
+            return ExitCode::from(1);
+        }
+        println!("Enabled safe \"distill-only\" preset in {}", cfg_path.display());
+        return ExitCode::SUCCESS;
+    }
+
     let mode = match raw.as_str() {
         "local" | "offline" => "local",
         "hybrid" | "auto" => "hybrid",
         "jev" | "cloud" | "api" => "jev",
         other => {
-            eprintln!("unknown mode '{other}' — use: local | hybrid | jev");
+            eprintln!("unknown mode '{other}' — use: local | hybrid | jev | distill-only");
             return ExitCode::from(2);
         }
     };
 
-    let mut obj: serde_json::Map<String, serde_json::Value> = std::fs::read_to_string(&cfg_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
     obj.insert("scorerMode".to_string(), serde_json::Value::String(mode.to_string()));
     if let Some(parent) = cfg_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -1456,12 +1520,14 @@ fn print_help() {
         "tokencrunch {VERSION} — Fast Rust context optimizer & offline/Jev compactor\n\
          \n\
          EVERYDAY COMMANDS:\n\
-           install [all|agy|claude|codex|pi|omp|skills]\n\
-                                               Auto-wire hooks, MCP, Pi/OMP extension, & agent skill (reversible via `uninstall`)\n\
-           mode [local|hybrid|jev]             Switch between 100% offline (Ettin-17M), hybrid, or Jev-only\n\
+           install [all|agy|claude|codex|pi|omp|skills] [--scope user|project|local]\n\
+                                               Hot-install hooks with automatic backups (reversible via `uninstall`)\n\
+           mode [local|hybrid|jev|distill-only] [--project]\n\
+                                               Switch scorer mode or enable the safe distill-only preset\n\
            setup [--api-key KEY]               Save TYPESAFE_API_KEY (0600) & run doctor\n\
            doctor                              Health check (binary, mode, local model, API key, config)\n\
-           stats [conv-id] [--json]            Cumulative tokens, 200k windows, & estimated $ saved across all sessions\n\
+           stats [conv-id] [--by-agent] [--json]\n\
+                                               Per-session & per-subagent tokens saved, guard fires, & false-cut signals\n\
            xray <conv-id|path> [--retune]      Rank heaviest tool calls across agy/claude/codex/pi (add --retune --all)\n\
            find <log|dir> \"<query>\" [--jev]    Search a spilled log OR directory (BM25 + Ettin-17M offline / Jev)\n\
            compact <conv-id|path> [--local|--hybrid|--jev] [--anchors-out P]\n\

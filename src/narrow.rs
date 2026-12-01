@@ -36,7 +36,7 @@ fn is_probably_binary_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn wants_whole_file(task: &str) -> bool {
+pub fn wants_whole_file(task: &str) -> bool {
     let lower = task.to_ascii_lowercase();
     lower.contains("entire file")
         || lower.contains("whole file")
@@ -45,6 +45,40 @@ fn wants_whole_file(task: &str) -> bool {
         || lower.contains("audit the file")
         || lower.contains("line by line")
         || lower.contains("summarize the file")
+        || wants_to_edit(&lower)
+}
+
+/// Returns true when the task indicates editing/patching so builders cutting exact patch
+/// hunks always receive the full file rather than a narrowed slice.
+pub fn wants_to_edit(lower_task: &str) -> bool {
+    let words: Vec<&str> = lower_task
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().any(|w| {
+        matches!(
+            *w,
+            "edit"
+                | "edits"
+                | "editing"
+                | "patch"
+                | "patches"
+                | "patching"
+                | "hunk"
+                | "hunks"
+                | "modify"
+                | "replace"
+                | "rewrite"
+                | "refactor"
+                | "apply_patch"
+                | "edit_file"
+                | "write_file"
+                | "diff"
+                | "implement"
+                | "update"
+                | "fix"
+        )
+    })
 }
 
 /// Extracts high-signal code identifiers from a prompt (snake_case, SCREAMING_SNAKE,
@@ -195,7 +229,18 @@ fn is_structural_line(line: &str) -> bool {
 struct NarrowCacheEntry {
     mtime_secs: u64,
     file_len: u64,
+    #[serde(default)]
+    content_hash: u64,
     suggestion: Option<NarrowSuggestion>,
+}
+
+pub fn fnv1a64_bytes(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 fn fnv1a_hex(parts: &[&str]) -> String {
@@ -213,7 +258,7 @@ fn fnv1a_hex(parts: &[&str]) -> String {
 
 /// Proactively narrows an un-ranged `read_file` call on a large file:
 /// 1. Local <1ms exact-symbol fast path (zero network, works even offline).
-/// 2. Local mtime+size disk cache (2ms repeat hits).
+/// 2. Local mtime+size+content-hash disk cache (2ms repeat hits).
 /// 3. Semantic Jev `noul` block scoring when an `asker` is provided.
 pub fn suggest_read_range(
     path: &Path,
@@ -234,6 +279,11 @@ pub fn suggest_read_range(
         return Ok(None);
     }
 
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(_) => return Ok(None),
+    };
+    let content_hash = fnv1a64_bytes(raw.as_bytes());
     let mtime_secs = meta
         .modified()
         .ok()
@@ -244,18 +294,17 @@ pub fn suggest_read_range(
     let cache_path = plugin_data_dir()
         .join("narrow-cache")
         .join(format!("{cache_key}.json"));
-    if let Ok(raw) = fs::read_to_string(&cache_path) {
-        if let Ok(entry) = serde_json::from_str::<NarrowCacheEntry>(&raw) {
-            if entry.mtime_secs == mtime_secs && entry.file_len == meta.len() {
+    if let Ok(cached_raw) = fs::read_to_string(&cache_path) {
+        if let Ok(entry) = serde_json::from_str::<NarrowCacheEntry>(&cached_raw) {
+            if entry.mtime_secs == mtime_secs
+                && entry.file_len == meta.len()
+                && entry.content_hash == content_hash
+            {
                 return Ok(entry.suggestion);
             }
         }
     }
 
-    let raw = match fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(_) => return Ok(None),
-    };
     let lines: Vec<&str> = raw.lines().collect();
     let total_lines = lines.len();
     if total_lines <= min_lines {
@@ -394,6 +443,7 @@ pub fn suggest_read_range(
     let cache_entry = NarrowCacheEntry {
         mtime_secs,
         file_len: meta.len(),
+        content_hash,
         suggestion: suggestion.clone(),
     };
     if let Ok(j) = serde_json::to_string(&cache_entry) {
@@ -436,9 +486,10 @@ mod tests {
     }
 
     #[test]
-    fn skips_whole_file_review_requests() {
+    fn skips_whole_file_review_and_edit_requests() {
         assert!(wants_whole_file("Please review the entire file carefully"));
-        assert!(!wants_whole_file("fix the crash in target_calc"));
+        assert!(wants_whole_file("edit and patch target_calc to fix the crash"));
+        assert!(!wants_whole_file("explain how target_calc works"));
     }
 
     #[test]
@@ -458,7 +509,7 @@ mod tests {
 
         let sug = suggest_read_range(
             &file,
-            "fix NaN in compute_pressure_gradient",
+            "inspect NaN behavior in compute_pressure_gradient",
             None,
             300,
             0.55,

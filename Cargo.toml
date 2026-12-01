@@ -1,6 +1,6 @@
 [package]
 name = "tokencrunch"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Fast Rust context optimizer, Code Mode MCP, offline Ettin-17M ONNX reranker, and cache-aware proxy for AI coding agents"
 license = "MIT"
@@ -31,6 +31,7 @@ local-onnx = ["dep:ort", "dep:tokenizers"]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
+regex-lite = "0.1"
 ort = { version = "2.0.0-rc.11", optional = true, default-features = false, features = ["std", "download-binaries", "tls-rustls"] }
 tokenizers = { version = "0.23.2", optional = true, default-features = false, features = ["fancy-regex"] }
 

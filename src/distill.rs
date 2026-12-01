@@ -8,8 +8,9 @@ use std::process::{Command, Stdio};
 use crate::jev::{noul_answer, JevAsker, JevQuestions, NoulQuestion};
 use crate::metrics::{now_unix, record, MetricEvent};
 
-const MAX_ERROR_CLUSTERS: usize = 8;
-const MAX_ERROR_LINES_TOTAL: usize = 90;
+const MAX_ERROR_CLUSTERS: usize = 24;
+const MAX_ERROR_LINES_TOTAL: usize = 200;
+const MAX_METRIC_LINES: usize = 32;
 const HEAD_LINES: usize = 10;
 const TAIL_LINES: usize = 16;
 
@@ -18,15 +19,77 @@ pub fn resolve_shell() -> String {
         let name = Path::new(&sh)
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("");
-        if matches!(name, "zsh" | "bash" | "sh") && Path::new(&sh).is_file() {
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "zsh" | "bash" | "sh" | "bash.exe" | "sh.exe" | "pwsh.exe" | "powershell.exe"
+        ) && Path::new(&sh).is_file()
+        {
             return sh;
         }
     }
-    if cfg!(target_os = "macos") && Path::new("/bin/zsh").is_file() {
-        return "/bin/zsh".to_string();
+    #[cfg(windows)]
+    {
+        for candidate in [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            r"C:\Program Files (x86)\Git\bin\bash.exe",
+            r"C:\msys64\usr\bin\bash.exe",
+        ] {
+            if Path::new(candidate).is_file() {
+                return candidate.to_string();
+            }
+        }
+        // Check PATH for bash.exe (Git Bash / MSYS2)
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let cand = dir.join("bash.exe");
+                if cand.is_file() {
+                    return cand.display().to_string();
+                }
+            }
+        }
+        for candidate in ["pwsh.exe", "powershell.exe", "cmd.exe"] {
+            if let Ok(path_var) = std::env::var("PATH") {
+                for dir in std::env::split_paths(&path_var) {
+                    let cand = dir.join(candidate);
+                    if cand.is_file() {
+                        return cand.display().to_string();
+                    }
+                }
+            }
+        }
+        return "cmd.exe".to_string();
     }
-    "/bin/sh".to_string()
+    #[cfg(not(windows))]
+    {
+        if cfg!(target_os = "macos") && Path::new("/bin/zsh").is_file() {
+            return "/bin/zsh".to_string();
+        }
+        "/bin/sh".to_string()
+    }
+}
+
+fn build_shell_command(shell: &str, cmd: &str) -> Command {
+    let mut c = Command::new(shell);
+    let name = Path::new(shell)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(shell)
+        .to_ascii_lowercase();
+    match name.as_str() {
+        "cmd" | "cmd.exe" => {
+            c.arg("/C").arg(cmd);
+        }
+        "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => {
+            c.args(["-NoProfile", "-NonInteractive", "-Command", cmd]);
+        }
+        _ => {
+            c.arg("-c").arg(cmd);
+        }
+    }
+    c
 }
 
 fn exit_status_code(status: std::process::ExitStatus) -> i32 {
@@ -43,20 +106,52 @@ fn exit_status_code(status: std::process::ExitStatus) -> i32 {
     1
 }
 
-/// Executes `cmd` via the user's shell (`zsh` on macOS, `bash`/`sh` elsewhere),
+fn write_spill_guaranteed(raw: &[u8], preferred: Option<&Path>) -> Option<String> {
+    if let Some(path) = preferred {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if fs::write(path, raw).is_ok() {
+            return Some(path.display().to_string());
+        }
+    }
+    // Fail-safe fallback spill in temp_dir so raw output is NEVER lost
+    let fallback = std::env::temp_dir()
+        .join("tokencrunch-spills")
+        .join(format!("spill-{}-{}.log", std::process::id(), now_unix()));
+    if let Some(parent) = fallback.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if fs::write(&fallback, raw).is_ok() {
+        Some(fallback.display().to_string())
+    } else {
+        None
+    }
+}
+
+/// Executes `cmd` via the user's shell (`zsh` on macOS, Git Bash/PowerShell on Windows, `bash`/`sh` on Linux),
 /// captures stdout & stderr cleanly without mid-line interleaving, preserves exit status
 /// (including Unix signal codes `128 + sig`), spills full raw output if >= `min_bytes`,
-/// and emits a hyper-lean distilled view.
+/// and emits a hyper-lean distilled view. Always fails open to raw output on any distillation error.
+#[allow(dead_code)]
 pub fn exec_and_distill(
     cmd: &str,
     spill_path: Option<&Path>,
     min_bytes: usize,
     conversation_id: Option<&str>,
 ) -> Result<i32, String> {
+    exec_and_distill_with_agent(cmd, spill_path, min_bytes, conversation_id, None)
+}
+
+pub fn exec_and_distill_with_agent(
+    cmd: &str,
+    spill_path: Option<&Path>,
+    min_bytes: usize,
+    conversation_id: Option<&str>,
+    agent_id: Option<&str>,
+) -> Result<i32, String> {
     let shell = resolve_shell();
-    let mut child = Command::new(&shell)
-        .arg("-c")
-        .arg(cmd)
+    let mut child = build_shell_command(&shell, cmd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -104,18 +199,7 @@ pub fn exec_and_distill(
     }
 
     // Spill full raw output verbatim so nothing is ever lost
-    let spilled_to = if let Some(path) = spill_path {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if fs::write(path, &raw).is_ok() {
-            Some(path.display().to_string())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let spilled_to = write_spill_guaranteed(&raw, spill_path);
 
     // Guard against binary stdout (contains NUL in first 4KB)
     if raw[..raw.len().min(4096)].contains(&0) {
@@ -140,13 +224,23 @@ pub fn exec_and_distill(
         .ok()
         .map(|p| p.display().to_string());
     let cfg = crate::config::Config::load(None);
-    let distilled = distill_text_with_rules(
-        &raw_text,
-        spilled_to.as_deref(),
-        exe_hint.as_deref(),
-        &cfg.extra_error_patterns,
-        &cfg.extra_noise_patterns,
-    );
+    let distilled_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        distill_text_with_rules(
+            &raw_text,
+            spilled_to.as_deref(),
+            exe_hint.as_deref(),
+            &cfg.extra_error_patterns,
+            &cfg.extra_noise_patterns,
+        )
+    }));
+
+    let Ok(distilled) = distilled_res else {
+        // Fail open: never lose output if distillation panics
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(&raw);
+        let _ = out.flush();
+        return Ok(exit_code);
+    };
 
     if distilled.len() * 4 >= raw.len() * 3 {
         let mut out = std::io::stdout().lock();
@@ -162,6 +256,7 @@ pub fn exec_and_distill(
                     raw_bytes: raw.len(),
                     out_bytes: distilled.len(),
                     est_tokens_saved: est_saved,
+                    agent_id: agent_id.map(str::to_string),
                 },
             );
         }
@@ -193,18 +288,7 @@ pub fn distill_stdin(
         return Ok(());
     }
 
-    let spilled_to = if let Some(path) = spill_path {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if fs::write(path, &raw).is_ok() {
-            Some(path.display().to_string())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let spilled_to = write_spill_guaranteed(&raw, spill_path);
 
     if raw[..raw.len().min(4096)].contains(&0) {
         let note = match spilled_to {
@@ -225,13 +309,21 @@ pub fn distill_stdin(
 
     let raw_text = String::from_utf8_lossy(&raw);
     let cfg = crate::config::Config::load(None);
-    let distilled = distill_text_with_rules(
-        &raw_text,
-        spilled_to.as_deref(),
-        None,
-        &cfg.extra_error_patterns,
-        &cfg.extra_noise_patterns,
-    );
+    let distilled_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        distill_text_with_rules(
+            &raw_text,
+            spilled_to.as_deref(),
+            None,
+            &cfg.extra_error_patterns,
+            &cfg.extra_noise_patterns,
+        )
+    }));
+    let Ok(distilled) = distilled_res else {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(&raw);
+        let _ = out.flush();
+        return Ok(());
+    };
 
     if distilled.len() * 4 >= raw.len() * 3 {
         let mut out = std::io::stdout().lock();
@@ -246,6 +338,7 @@ pub fn distill_stdin(
                     raw_bytes: raw.len(),
                     out_bytes: distilled.len(),
                     est_tokens_saved: raw.len().saturating_sub(distilled.len()) / 4,
+                    agent_id: None,
                 },
             );
         }
@@ -314,16 +407,117 @@ pub fn strip_ansi_and_cr(line: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+fn has_nonzero_kv(lower: &str, key: &str) -> bool {
+    let mut rest = lower;
+    while let Some(idx) = rest.find(key) {
+        let after = &rest[idx + key.len()..];
+        let digits: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        if let Ok(v) = digits.parse::<i64>() {
+            if v != 0 {
+                return true;
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
+fn contains_hex_hash(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 6 <= bytes.len() {
+        if bytes[i] == b'0' && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+            let mut j = i + 2;
+            let mut hex_digits = 0usize;
+            while j < bytes.len() && (bytes[j].is_ascii_hexdigit() || bytes[j] == b'-') {
+                if bytes[j].is_ascii_hexdigit() {
+                    hex_digits += 1;
+                }
+                j += 1;
+            }
+            if hex_digits >= 4 {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_ninja_progress(trimmed: &str) -> bool {
+    // Matches `[12/340] Building CXX object ...`, `[1/4] Linking ...`, etc.
+    let Some(rest) = trimmed.strip_prefix('[') else {
+        return false;
+    };
+    let Some((frac, after)) = rest.split_once("] ") else {
+        return false;
+    };
+    let Some((a, b)) = frac.split_once('/') else {
+        return false;
+    };
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty()
+        || b.is_empty()
+        || !a.bytes().all(|c| c.is_ascii_digit())
+        || !b.bytes().all(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    let al = after.trim_start();
+    // Never classify Ninja failure lines as progress
+    !al.starts_with("FAILED") && !al.starts_with("ERROR") && !al.contains("error:")
+}
+
+fn is_ctest_passing_line(trimmed: &str) -> bool {
+    // ` 12/300 Test  #12: mesh_basic ......................   Passed    0.12 sec`
+    // or `        Start  12: mesh_basic`
+    if trimmed.starts_with("Start ") && trimmed.contains(':') && !trimmed.contains("FAIL") {
+        return true;
+    }
+    if trimmed.contains("Test #") && trimmed.contains("Passed") && !trimmed.contains("Failed") {
+        return true;
+    }
+    false
+}
+
+fn is_ctest_failing_line(trimmed: &str) -> bool {
+    (trimmed.contains("Test #")
+        && (trimmed.contains("***Failed")
+            || trimmed.contains("***Timeout")
+            || trimmed.contains("***Exception")
+            || trimmed.contains("***Not Run")
+            || trimmed.contains("Subprocess aborted")))
+        || trimmed.starts_with("The following tests FAILED:")
+        || (trimmed.contains(" - ") && (trimmed.contains("(Failed)") || trimmed.contains("(Timeout)") || trimmed.contains("(SEGFAULT)") || trimmed.contains("(Subprocess aborted)")))
+}
+
 fn is_error_line(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return false;
     }
+    if is_ctest_failing_line(trimmed) {
+        return true;
+    }
     let lower = trimmed.to_ascii_lowercase();
     lower.starts_with("error")
         || lower.contains("error[e")
         || lower.contains(": error:")
+        || lower.contains(": error c")
+        || lower.contains(": fatal error")
         || lower.contains("] error:")
+        || lower.contains("script error:")
+        || lower.contains("user error:")
+        || lower.contains("parse error:")
+        || lower.contains("cmake error")
+        || lower.contains("ninja: build stopped")
+        || lower.contains("ninja: error:")
+        || lower.contains("ld returned 1")
+        || lower.contains("lnk20")
         || lower.starts_with("fatal:")
         || lower.starts_with("panic")
         || lower.contains("panicked at")
@@ -333,16 +527,26 @@ fn is_error_line(line: &str) -> bool {
         || lower.contains("assertion `")
         || lower.starts_with("fail ")
         || lower.starts_with("fail:")
+        || lower.starts_with("[fail]")
+        || lower.starts_with("failed:")
         || lower.starts_with("--- fail:")
+        || lower.starts_with("not ok ")
         || lower.contains(" ... failed")
         || lower.contains("test result: failed")
         || lower.contains("undefined reference")
         || lower.contains("segmentation fault")
+        || lower.contains("segfault")
         || lower.starts_with("exception:")
+        || has_nonzero_kv(&lower, "rc=")
+        || has_nonzero_kv(&lower, "fails=")
         || trimmed.starts_with("✗ ")
         || trimmed.starts_with("× ")
         || trimmed.starts_with("FAIL ")
+        || trimmed.starts_with("FAIL:")
         || trimmed.starts_with("FAILED ")
+        || trimmed.starts_with("FAILED:")
+        || trimmed.starts_with("ERROR:")
+        || trimmed.starts_with("SCRIPT ERROR:")
         || trimmed.starts_with("E   ")
         || trimmed.starts_with("<<<<<<<")
 }
@@ -355,9 +559,45 @@ fn extract_failing_test_name(line: &str) -> Option<&str> {
             return Some(name.trim());
         }
     }
+    // CTest: `12/300 Test #12: solver_smoke ...***Failed 0.42 sec`
+    if let Some(idx) = t.find("Test #") {
+        if t.contains("***Failed") || t.contains("***Timeout") || t.contains("***Exception") {
+            let after = &t[idx + 6..];
+            if let Some((_, name_rest)) = after.split_once(':') {
+                let name = name_rest
+                    .trim_start()
+                    .split(|c: char| c.is_whitespace() || c == '.')
+                    .next()
+                    .unwrap_or("");
+                if !name.is_empty() {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    // CTest summary list: `12 - solver_smoke (Failed)`
+    if let Some((num, rest)) = t.split_once(" - ") {
+        if !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+            && (rest.contains("(Failed)") || rest.contains("(Timeout)") || rest.contains("(SEGFAULT)"))
+        {
+            return rest.split_whitespace().next();
+        }
+    }
     // Go: `--- FAIL: TestSomething (0.01s)`
     if let Some(rest) = t.strip_prefix("--- FAIL: ") {
         return rest.split_whitespace().next();
+    }
+    // Godot / Prove: `FAIL: test_name` or `[FAIL] test_name`
+    if let Some(rest) = t.strip_prefix("FAIL: ").or_else(|| t.strip_prefix("[FAIL] ")) {
+        return rest.split_whitespace().next();
+    }
+    // TAP: `not ok 12 - test_name`
+    if let Some(rest) = t.strip_prefix("not ok ") {
+        if let Some((_, name)) = rest.split_once(" - ") {
+            return name.split_whitespace().next();
+        }
+        return rest.split_whitespace().nth(1);
     }
     // Pytest: `FAILED tests/test_a.py::test_fn - ...`
     if let Some(rest) = t.strip_prefix("FAILED ") {
@@ -510,6 +750,17 @@ fn try_distill_search_hits(
     if lines.len() < 30 {
         return None;
     }
+    // Never misclassify compiler/test/Godot error logs as search hits
+    if lines.iter().any(|l| {
+        let t = l.trim();
+        t.contains(": error:")
+            || t.contains("SCRIPT ERROR:")
+            || t.starts_with("FAILED:")
+            || t.contains("Test #")
+            || is_ninja_progress(t)
+    }) {
+        return None;
+    }
     let mut matched = 0usize;
     let mut non_empty = 0usize;
     let mut groups: BTreeMap<String, (usize, usize, usize, Vec<String>)> = BTreeMap::new();
@@ -631,9 +882,6 @@ pub fn distill_text_with_rules(
             continue;
         }
         let line_no = idx + 1;
-        if head.len() < HEAD_LINES {
-            head.push((line_no, line.as_ref()));
-        }
         if prev_norm == Some(trimmed) {
             dedup_suppressed += 1;
             continue;
@@ -650,41 +898,59 @@ pub fn distill_text_with_rules(
             .as_deref()
             .map(|l| extra_noise_lower.iter().any(|p| l.contains(p.as_str())))
             .unwrap_or(false);
-        if is_custom_noise
-            || trimmed.starts_with("Compiling ")
-            || trimmed.starts_with("Building ")
-            || trimmed.starts_with("Downloading ")
-            || (trimmed.starts_with('[') && trimmed.contains("%] "))
-        {
-            compiling_count += 1;
-        } else if trimmed.ends_with(" ... ok")
-            || trimmed.starts_with("PASS ")
-            || trimmed.starts_with("✓ ")
-            || trimmed.starts_with("ok  \t")
-            || trimmed.starts_with("[ RUN      ]")
-            || trimmed.starts_with("[       OK ]")
-            || (trimmed.contains("Test #") && trimmed.contains("Passed"))
-        {
-            passing_tests_count += 1;
-        }
-
-        if let Some(tname) = extract_failing_test_name(line.as_ref()) {
-            if failing_tests.len() < 20 {
-                failing_tests.insert(tname.to_string());
-            }
-        }
-
         let is_custom_err = line_lower
             .as_deref()
             .map(|l| extra_err_lower.iter().any(|p| l.contains(p.as_str())))
             .unwrap_or(false);
-        if is_custom_err || is_error_line(line.as_ref()) {
+        let is_err = is_custom_err || is_error_line(line.as_ref());
+
+        if !is_err
+            && (is_custom_noise
+                || is_ninja_progress(trimmed)
+                || trimmed.starts_with("Compiling ")
+                || trimmed.starts_with("Building ")
+                || trimmed.starts_with("Downloading ")
+                || trimmed.starts_with("Scanning dependencies")
+                || trimmed.starts_with("Built target ")
+                || trimmed.starts_with("Consolidate compiler generated")
+                || trimmed.starts_with("make[")
+                || (trimmed.starts_with('[') && trimmed.contains("%] ")))
+        {
+            compiling_count += 1;
+            continue;
+        } else if !is_err
+            && (is_ctest_passing_line(trimmed)
+                || trimmed.ends_with(" ... ok")
+                || trimmed.starts_with("PASS ")
+                || trimmed.starts_with("PASS:")
+                || trimmed.starts_with("[PASS]")
+                || trimmed.starts_with("✓ ")
+                || trimmed.starts_with("ok  \t")
+                || (trimmed.starts_with("ok ") && trimmed.contains(" - "))
+                || trimmed.starts_with("[ RUN      ]")
+                || trimmed.starts_with("[       OK ]"))
+        {
+            passing_tests_count += 1;
+            continue;
+        }
+
+        if head.len() < HEAD_LINES {
+            head.push((line_no, line.as_ref()));
+        }
+
+        if let Some(tname) = extract_failing_test_name(line.as_ref()) {
+            if failing_tests.len() < 40 {
+                failing_tests.insert(tname.to_string());
+            }
+        }
+
+        if is_err {
             error_indices.push(idx);
         } else if is_warning_line(line.as_ref()) {
             let sig = normalize_warning_sig(line.as_ref());
             let entry = warning_groups.entry(sig).or_insert((0, line_no));
             entry.0 += 1;
-        } else if is_metric_line(trimmed) && metric_lines.len() < 16 {
+        } else if is_metric_line(trimmed) && metric_lines.len() < MAX_METRIC_LINES {
             metric_lines.push((line_no, trimmed));
         }
         if is_section_header(line.as_ref()) && sections.len() < 16 {
@@ -709,7 +975,13 @@ pub fn distill_text_with_rules(
     let mut tail: Vec<(usize, &str)> = Vec::new();
     for (idx, line) in lines.iter().enumerate().rev() {
         let t = line.trim();
-        if !t.is_empty() && !is_progress_spam(t) {
+        if !t.is_empty()
+            && !is_progress_spam(t)
+            && !is_ninja_progress(t)
+            && !is_ctest_passing_line(t)
+            && !t.starts_with("PASS:")
+            && !t.starts_with("[PASS]")
+        {
             tail.push((idx + 1, line.as_ref()));
             if tail.len() >= TAIL_LINES {
                 break;
@@ -784,6 +1056,16 @@ pub fn distill_text_with_rules(
                 clusters.len() - shown_clusters,
                 remaining.join(", ")
             ));
+            // Guarantee every remaining error/failure hit line itself is still preserved verbatim
+            let mut extra_emitted = 0usize;
+            for &(s, e) in &clusters[shown_clusters..] {
+                for &err_i in &error_indices {
+                    if err_i >= s && err_i <= e && extra_emitted < 120 {
+                        out.push_str(&format!("  L{}: {}\n", err_i + 1, lines[err_i].as_ref()));
+                        extra_emitted += 1;
+                    }
+                }
+            }
         }
     }
 
@@ -906,8 +1188,11 @@ fn is_progress_spam(trimmed: &str) -> bool {
 /// Returns true for high-signal quantitative benchmark, metric, or test-summary lines
 /// (e.g. PSNR, SSIM, latency ms, fps, pass/fail totals) worth preserving verbatim.
 pub fn is_metric_line(trimmed: &str) -> bool {
-    if trimmed.len() < 8 || trimmed.len() > 260 {
+    if trimmed.len() < 4 || trimmed.len() > 300 {
         return false;
+    }
+    if contains_hex_hash(trimmed) {
+        return true;
     }
     if !trimmed.bytes().any(|b| b.is_ascii_digit()) {
         return false;
@@ -928,6 +1213,15 @@ pub fn is_metric_line(trimmed: &str) -> bool {
         "[  failed  ]",
         "tests passed",
         "tests failed",
+        "% tests passed",
+        "total test time",
+        "checks=",
+        "fails=",
+        "rc=",
+        "godot engine",
+        "asserts:",
+        "total time:",
+        "elapsed",
         "median:",
         "p95",
         "p99",
@@ -1508,5 +1802,72 @@ mod tests {
         assert!(out.contains("PSNR=31.42 dB"), "must preserve PSNR metric: {out}");
         assert!(out.contains("[  FAILED  ] MeshFx.BakeTest31"));
         assert!(out.contains("60 passing tests") || out.contains("passing tests"));
+    }
+
+    #[test]
+    fn acceptance_distills_ctest_ninja_and_godot_keeping_every_failure_hash_and_summary() {
+        // 1. CTest (300 tests: 297 passed, 3 failed)
+        let mut ctest = String::from("Test project /mnt/c/work/engine/build\n");
+        for i in 1..=297 {
+            ctest.push_str(&format!("        Start {i:>3}: unit_mesh_{i}\n"));
+            ctest.push_str(&format!(
+                "{i:>3}/300 Test #{i:>3}: unit_mesh_{i} ......................   Passed    0.05 sec\n"
+            ));
+        }
+        ctest.push_str("298/300 Test #298: pyro_advect_nan ................***Failed    0.42 sec\n");
+        ctest.push_str("299/300 Test #299: voxel_grid_bounds ..............***Timeout   5.00 sec\n");
+        ctest.push_str("300/300 Test #300: mesh_stitch_seam ...............***Exception: SegFault  0.11 sec\n");
+        ctest.push_str("99% tests passed, 3 tests failed out of 300\n");
+        ctest.push_str("Total Test time (real) =  42.18 sec\n");
+        ctest.push_str("The following tests FAILED:\n");
+        ctest.push_str("\t298 - pyro_advect_nan (Failed)\n");
+        ctest.push_str("\t299 - voxel_grid_bounds (Timeout)\n");
+        ctest.push_str("\t300 - mesh_stitch_seam (SEGFAULT)\n");
+
+        let out_ctest = distill_text(&ctest, Some("/tmp/ctest.log"));
+        assert!(out_ctest.len() < ctest.len() / 5, "ctest must shrink heavily");
+        assert!(!out_ctest.contains("unit_mesh_150"), "passing tests must be dropped");
+        assert!(out_ctest.contains("pyro_advect_nan"));
+        assert!(out_ctest.contains("voxel_grid_bounds"));
+        assert!(out_ctest.contains("mesh_stitch_seam"));
+        assert!(out_ctest.contains("99% tests passed, 3 tests failed out of 300"));
+        assert!(out_ctest.contains("Total Test time (real) =  42.18 sec"));
+
+        // 2. Ninja -j1 C++ build
+        let mut ninja = String::new();
+        for i in 1..=200 {
+            ninja.push_str(&format!(
+                "[{i}/200] Building CXX object src/module_{i}.cpp.o\n"
+            ));
+        }
+        ninja.push_str("FAILED: src/solver.cpp.o\n");
+        ninja.push_str("/mnt/c/work/src/solver.cpp:142:17: error: 'advect_flux' was not declared in this scope\n");
+        ninja.push_str("ninja: build stopped: subcommand failed.\n");
+
+        let out_ninja = distill_text(&ninja, Some("/tmp/ninja.log"));
+        assert!(out_ninja.len() < ninja.len() / 4, "ninja must shrink heavily");
+        assert!(!out_ninja.contains("[100/200] Building CXX"));
+        assert!(out_ninja.contains("FAILED: src/solver.cpp.o"));
+        assert!(out_ninja.contains("error: 'advect_flux' was not declared"));
+        assert!(out_ninja.contains("ninja: build stopped: subcommand failed."));
+
+        // 3. Godot headless test suite + prove log
+        let mut godot = String::from("Godot Engine v4.3.stable.official.77dcf97d8\n");
+        for i in 1..=200 {
+            godot.push_str(&format!("PASS: test_scene_{i} (12 ms)\n"));
+        }
+        godot.push_str("SCRIPT ERROR: Invalid get index 'velocity' (on base: 'null instance')\n");
+        godot.push_str("ERROR: Condition \"!body\" is true. Returning: ERR_INVALID_PARAMETER\n");
+        godot.push_str("FAIL: boss_ai_phase2 expected state=ALERT got IDLE\n");
+        godot.push_str("PROVE frame_hash=0x9f4a-2c1e-88ab checks=203 fails=3 rc=1 elapsed=1840ms\n");
+
+        let out_godot = distill_text(&godot, Some("/tmp/godot.log"));
+        assert!(out_godot.len() < godot.len() / 4, "godot log must shrink heavily");
+        assert!(!out_godot.contains("PASS: test_scene_100"));
+        assert!(out_godot.contains("SCRIPT ERROR: Invalid get index 'velocity'"));
+        assert!(out_godot.contains("ERROR: Condition \"!body\" is true"));
+        assert!(out_godot.contains("FAIL: boss_ai_phase2"));
+        assert!(out_godot.contains("checks=203 fails=3 rc=1"));
+        assert!(out_godot.contains("0x9f4a-2c1e-88ab"));
     }
 }

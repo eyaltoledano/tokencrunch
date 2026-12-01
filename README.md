@@ -11,12 +11,12 @@
 
 Most tools wait until your context window is full and then summarize everything away. **`tokencrunch` prevents ~85–90% of token burn *before* compaction ever triggers:**
 
-- **Spills noisy build/test/git/render logs to disk and distills `387 KB → 1.9 KB`** (keeps exact errors + metrics like `PSNR`/`ms`, strips `\r` progress bars)
-- **Narrows large file reads automatically (`1,000 → 70 lines`) & blocks unchanged repeat-reads**
-- **Kills 3× identical failing command spin loops** before they waste 30–50k tokens
+- **Spills noisy build/test/git/render logs to disk and distills `387 KB → 1.9 KB`** (sees through `wsl ... bash -c`, distills `cmake`/`ninja`/`ctest`/Godot/prove logs, keeps exact errors + `rc=`/`checks=`/`0x` hashes + metrics, strips `\r` progress bars)
+- **Hash-verified repeat-read guard & opt-in read narrowing** (read narrowing is **off by default** and skips edited/small `<2000`-line files so builders cutting exact patch hunks always get the full file)
+- **Polling-safe spin-loop guard** (exempts `test -e`/`grep`/`tail`/`ls | grep`/sleep polls, exit-1 not-found checks, changed outputs, and custom regex allowlists; never blocks silently)
 - **Searches 100k-line logs or whole repos in milliseconds** (zero-alloc BM25 + local Ettin-17M ONNX)
-- **Live context pruning** for Pi / Oh-My-Pi — and Claude Code / Codex via a cache-aware local proxy (prunes stale reads, collapses old edits & ages out old screenshots)
-- **Never ends your session** (100% offline `$0` default, or optional TypeSafe Jev hybrid)
+- **Live context pruning** for Pi / Oh-My-Pi — and Claude Code / Codex via a cache-aware fail-open local proxy (prunes stale reads, collapses old edits & ages out old screenshots)
+- **Native Windows + macOS + Linux & safe multi-agent config** (per-subagent `.tokencrunch.json`, atomic hot-install backups, `<200 ms` fail-open hooks, and per-subagent `stats --by-agent` with false-cut tracking)
 
 ---
 
@@ -43,19 +43,25 @@ brew install eyaltoledano/tap/tokencrunch
 # Cargo (crates.io)
 cargo install tokencrunch
 
-# npm / npx
+# npm / npx (macOS, Linux & Windows x64)
 npm i -g tokencrunch                 # or: npx tokencrunch doctor
+
+# Windows prebuilt zip / exe
+# Download tokencrunch-windows-x64.zip from GitHub Releases (see docs/windows-wsl-multiagent.md)
 
 # Antigravity (agy) plugin
 agy plugin install https://github.com/eyaltoledano/tokencrunch
 ```
-Prebuilt binaries + `SHA256SUMS.txt` are also on [GitHub Releases](https://github.com/eyaltoledano/tokencrunch/releases/latest). *(Need a minimal ~2.5 MB binary without local ONNX? Build with `cargo install tokencrunch --no-default-features`.)*
+Prebuilt binaries (macOS arm64/x64, Linux x64/arm64, Windows x64 `.exe` + `.zip`) + `SHA256SUMS.txt` are on [GitHub Releases](https://github.com/eyaltoledano/tokencrunch/releases/latest). *(Need a minimal ~2.5 MB binary without local ONNX? Build with `cargo install tokencrunch --no-default-features`.)*
 
 ### 2. Pick mode & auto-wire every harness (2 commands)
 ```bash
 tokencrunch mode local        # 100% offline ($0) — auto-downloads 21 MB Ettin-17M ONNX
-tokencrunch install           # auto-detects & wires agy, Claude Code, Codex, Pi, Oh-My-Pi & ~/.agents/skills/tokencrunch
+# Or start ultra-conservatively on heavy multi-agent setups:
+# tokencrunch mode distill-only --project
+tokencrunch install           # hot-installs with automatic .bak backups (--scope user|project|local)
 ```
+> **Running Claude Code on Windows 10/11 + WSL2 with 8–12 parallel subagents?** Read the full [Windows + WSL2 + Multi-Agent Guide](docs/windows-wsl-multiagent.md) (includes the copy-paste safe `distill-only` config).
 *(Want TypeSafe Jev hybrid or Jev-only? Run `tokencrunch setup`, then `tokencrunch mode hybrid` or `tokencrunch mode jev`. Want self-hosted **Laya 421M / IVE-4B / Qwen3-Reranker**? Set `"baseUrl"` in `~/.gemini/config/tokencrunch.json`.)*
 
 ### 3. Optional: Cache-Aware Live Proxy (for Claude Code, Codex & any Anthropic/OpenAI client)
@@ -92,11 +98,11 @@ tokencrunch stats                                   # cumulative tokens, 200k wi
 
 | Command | What it does |
 | --- | --- |
-| `tokencrunch install [all\|agy\|claude\|codex\|pi\|omp\|skills]` | Auto-wire hooks, MCP, Pi/OMP extension, & agent skill (`uninstall` cleanly reverses) |
-| `tokencrunch mode [local\|hybrid\|jev]` | Switch between 100% offline (`Ettin-17M`), hybrid, or Jev-only |
+| `tokencrunch install [all\|agy\|claude\|codex\|pi\|omp\|skills] [--scope user\|project\|local]` | Atomic hot-install with automatic `.bak` backups (`uninstall` cleanly reverses) |
+| `tokencrunch mode [local\|hybrid\|jev\|distill-only] [--project]` | Switch scorer mode or enable the safe `distill-only` preset |
 | `tokencrunch setup [--api-key KEY]` | Save `TYPESAFE_API_KEY` (`0600`) & verify with `doctor` |
 | `tokencrunch doctor` | Health check (binary, mode, local ONNX model, key, and hooks) |
-| `tokencrunch stats [conv-id] [--json]` | Cumulative tokens, full 200k context windows, & estimated `$` saved across all sessions |
+| `tokencrunch stats [conv-id] [--by-agent] [--json]` | Per-session & per-subagent tokens saved, guard fire counts, & false-cut signals |
 | `tokencrunch xray <conv-id\|path> [--retune]` | Rank heaviest tool calls across `agy`/Claude/Codex/Pi; `--retune --all` audits Local vs. Jev |
 | `tokencrunch find <log\|dir> "<query>" [--jev]` | Unified search: spilled log OR codebase folder (BM25 + Ettin-17M offline / Jev) |
 | `tokencrunch compact <conv-id\|path> [--local\|--hybrid\|--jev] [--anchors-out P]` | Build `jev-anchors.md` verbatim anchors for in-place `/compact` |

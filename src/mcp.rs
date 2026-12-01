@@ -561,14 +561,20 @@ fn tool_code_exec(args: &Value) -> Result<String, String> {
         .clamp(1, 60);
     let cwd = args.get("cwd").and_then(|v| v.as_str()).map(PathBuf::from);
 
-    let (bin, flag) = match lang {
-        "python" | "python3" => ("python3", "-c"),
-        "node" | "js" | "javascript" => ("node", "-e"),
-        "sh" | "zsh" | "bash" => ("/bin/sh", "-c"),
+    let (bin, flag): (String, &str) = match lang {
+        "python" | "python3" => {
+            if cfg!(windows) {
+                ("python".to_string(), "-c")
+            } else {
+                ("python3".to_string(), "-c")
+            }
+        }
+        "node" | "js" | "javascript" => ("node".to_string(), "-e"),
+        "sh" | "zsh" | "bash" => (crate::distill::resolve_shell(), "-c"),
         other => return Err(format!("unsupported lang: {other}")),
     };
 
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(&bin);
     cmd.arg(flag)
         .arg(code)
         .stdout(Stdio::piped())

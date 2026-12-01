@@ -3,7 +3,8 @@ const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const binPath = path.join(__dirname, "tokencrunch-bin");
+const binName = process.platform === "win32" ? "tokencrunch-bin.exe" : "tokencrunch-bin";
+const binPath = path.join(__dirname, binName);
 if (!fs.existsSync(binPath)) {
   console.error(
     "tokencrunch binary not installed. Re-run `npm rebuild tokencrunch` or install with `cargo install tokencrunch`."

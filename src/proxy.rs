@@ -162,38 +162,44 @@ fn handle_connection(
                     || last == 0
             };
             if should_prune {
-                let stats = if path.contains("/messages") {
-                    prune_anthropic_payload(&mut root, cfg.keep_recent_messages, cfg.scorer_mode)
-                } else {
-                    prune_openai_payload(&mut root, cfg.keep_recent_messages, cfg.scorer_mode)
-                };
-                if stats.pruned {
-                    if let Ok(new_bytes) = serde_json::to_vec(&root) {
-                        let saved_bytes = body_bytes.len().saturating_sub(new_bytes.len());
-                        let saved_tok = saved_bytes / 4;
-                        eprintln!(
-                            "[tokencrunch proxy] {} -> {} bytes (~{}k tok saved | {} results, {} edits, {} imgs) in {}ms",
-                            body_bytes.len(),
-                            new_bytes.len(),
-                            saved_tok / 1000,
-                            stats.pruned_results,
-                            stats.collapsed_edits,
-                            stats.pruned_images,
-                            stats.elapsed_ms
-                        );
-                        record(
-                            "proxy",
-                            &MetricEvent::LivePrune {
-                                ts: now_unix(),
-                                pruned_results: stats.pruned_results,
-                                collapsed_edits: stats.collapsed_edits,
-                                pruned_images: stats.pruned_images,
-                                est_tokens_saved: saved_tok,
-                            },
-                        );
-                        body_bytes = new_bytes;
-                        let mut map = watermarks.lock().unwrap();
-                        map.insert(conv_key, body_bytes.len());
+                let prune_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let stats = if path.contains("/messages") {
+                        prune_anthropic_payload(&mut root, cfg.keep_recent_messages, cfg.scorer_mode)
+                    } else {
+                        prune_openai_payload(&mut root, cfg.keep_recent_messages, cfg.scorer_mode)
+                    };
+                    (stats, root)
+                }));
+                if let Ok((stats, pruned_root)) = prune_res {
+                    if stats.pruned {
+                        if let Ok(new_bytes) = serde_json::to_vec(&pruned_root) {
+                            let saved_bytes = body_bytes.len().saturating_sub(new_bytes.len());
+                            let saved_tok = saved_bytes / 4;
+                            eprintln!(
+                                "[tokencrunch proxy] {} -> {} bytes (~{}k tok saved | {} results, {} edits, {} imgs) in {}ms",
+                                body_bytes.len(),
+                                new_bytes.len(),
+                                saved_tok / 1000,
+                                stats.pruned_results,
+                                stats.collapsed_edits,
+                                stats.pruned_images,
+                                stats.elapsed_ms
+                            );
+                            record(
+                                "proxy",
+                                &MetricEvent::LivePrune {
+                                    ts: now_unix(),
+                                    pruned_results: stats.pruned_results,
+                                    collapsed_edits: stats.collapsed_edits,
+                                    pruned_images: stats.pruned_images,
+                                    est_tokens_saved: saved_tok,
+                                },
+                            );
+                            body_bytes = new_bytes;
+                            if let Ok(mut map) = watermarks.lock() {
+                                map.insert(conv_key, body_bytes.len());
+                            }
+                        }
                     }
                 }
             }

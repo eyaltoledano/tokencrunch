@@ -849,6 +849,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex-lite"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
+
+[[package]]
 name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1077,9 +1083,10 @@ dependencies = [
 
 [[package]]
 name = "tokencrunch"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "ort",
+ "regex-lite",
  "serde",
  "serde_json",
  "tokenizers",

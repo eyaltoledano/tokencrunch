@@ -17,19 +17,33 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             asset: tokencrunch-darwin-arm64
+            bin: tokencrunch
             flags: ""
+            zip: ""
           - os: macos-15-intel
             target: x86_64-apple-darwin
             asset: tokencrunch-darwin-x64
+            bin: tokencrunch
             flags: "--no-default-features"
+            zip: ""
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             asset: tokencrunch-linux-x64
+            bin: tokencrunch
             flags: ""
+            zip: ""
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             asset: tokencrunch-linux-arm64
+            bin: tokencrunch
             flags: ""
+            zip: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: tokencrunch-windows-x64.exe
+            bin: tokencrunch.exe
+            flags: ""
+            zip: tokencrunch-windows-x64.zip
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -38,13 +52,23 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - run: cargo build --release --target ${{ matrix.target }} ${{ matrix.flags }}
-      - run: |
+      - if: runner.os != 'Windows'
+        shell: bash
+        run: |
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/tokencrunch dist/${{ matrix.asset }}
+          cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/${{ matrix.asset }}
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/${{ matrix.bin }} dist/${{ matrix.asset }}
+          New-Item -ItemType Directory -Force -Path stage | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/${{ matrix.bin }} stage/tokencrunch.exe
+          Compress-Archive -Path stage/tokencrunch.exe -DestinationPath dist/${{ matrix.zip }} -Force
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+          path: dist/*
 
   publish:
     needs: build

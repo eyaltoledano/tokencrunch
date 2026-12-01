@@ -4,9 +4,55 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::config::home_dir;
+use crate::metrics::now_unix;
 
 const EMBEDDED_PI_EXTENSION: &str = include_str!("../pi-extension/tokencrunch.ts");
 const EMBEDDED_SKILL_MD: &str = include_str!("../.agents/skills/tokencrunch/SKILL.md");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudeScope {
+    User,
+    Project,
+    Local,
+}
+
+impl ClaudeScope {
+    pub fn parse_from_args(args: &[String]) -> Result<Self, String> {
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--scope" && i + 1 < args.len() {
+                return match args[i + 1].to_ascii_lowercase().as_str() {
+                    "user" | "global" => Ok(Self::User),
+                    "project" => Ok(Self::Project),
+                    "local" => Ok(Self::Local),
+                    other => Err(format!(
+                        "unknown --scope '{other}' (use: user | project | local)"
+                    )),
+                };
+            }
+            if let Some(val) = args[i].strip_prefix("--scope=") {
+                return match val.to_ascii_lowercase().as_str() {
+                    "user" | "global" => Ok(Self::User),
+                    "project" => Ok(Self::Project),
+                    "local" => Ok(Self::Local),
+                    other => Err(format!(
+                        "unknown --scope '{other}' (use: user | project | local)"
+                    )),
+                };
+            }
+            i += 1;
+        }
+        Ok(Self::User)
+    }
+
+    pub fn settings_path(&self, home: &Path, cwd: &Path) -> PathBuf {
+        match self {
+            Self::User => home.join(".claude/settings.json"),
+            Self::Project => cwd.join(".claude/settings.json"),
+            Self::Local => cwd.join(".claude/settings.local.json"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetHarness {
@@ -20,7 +66,21 @@ pub enum TargetHarness {
 
 impl TargetHarness {
     pub fn parse_list(args: &[String]) -> Result<Vec<Self>, String> {
-        if args.is_empty() || args.iter().any(|a| a.eq_ignore_ascii_case("all")) {
+        let mut positional = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--scope" {
+                i += 2;
+                continue;
+            }
+            if args[i].starts_with('-') {
+                i += 1;
+                continue;
+            }
+            positional.push(args[i].as_str());
+            i += 1;
+        }
+        if positional.is_empty() || positional.iter().any(|a| a.eq_ignore_ascii_case("all")) {
             return Ok(vec![
                 Self::Agy,
                 Self::Claude,
@@ -31,10 +91,7 @@ impl TargetHarness {
             ]);
         }
         let mut out = Vec::new();
-        for a in args {
-            if a.starts_with('-') {
-                continue;
-            }
+        for a in positional {
             match a.to_ascii_lowercase().as_str() {
                 "agy" | "antigravity" => out.push(Self::Agy),
                 "claude" | "claude-code" => out.push(Self::Claude),
@@ -49,28 +106,19 @@ impl TargetHarness {
                 }
             }
         }
-        if out.is_empty() {
-            Ok(vec![
-                Self::Agy,
-                Self::Claude,
-                Self::Codex,
-                Self::Pi,
-                Self::Omp,
-                Self::Skills,
-            ])
-        } else {
-            Ok(out)
-        }
+        Ok(out)
     }
 }
 
 pub fn run_install(args: &[String]) -> Result<(), String> {
-    let explicit = !args.is_empty() && !args.iter().any(|a| a.eq_ignore_ascii_case("all"));
+    let scope = ClaudeScope::parse_from_args(args)?;
     let targets = TargetHarness::parse_list(args)?;
-    let home = home_dir().ok_or_else(|| "HOME not set".to_string())?;
+    let explicit = targets.len() < 6;
+    let home = home_dir().ok_or_else(|| "HOME / USERPROFILE not set".to_string())?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| home.clone());
     let bin = resolve_bin_cmd();
 
-    println!("tokencrunch install (binary: {bin}):");
+    println!("tokencrunch install (binary: {bin}, claude scope: {scope:?}):");
     let mut installed_any = false;
 
     for t in targets {
@@ -91,7 +139,7 @@ pub fn run_install(args: &[String]) -> Result<(), String> {
                 if !explicit && !home.join(".claude").is_dir() && !cmd_exists("claude") {
                     continue;
                 }
-                match install_claude(&home, &bin) {
+                match install_claude_scoped(&home, &cwd, scope, &bin) {
                     Ok(msg) => {
                         println!("  [ok]   Claude Code: {msg}");
                         installed_any = true;
@@ -116,7 +164,7 @@ pub fn run_install(args: &[String]) -> Result<(), String> {
                     continue;
                 }
                 let dst = home.join(".pi/agent/extensions/tokencrunch.ts");
-                write_file_checked(&dst, EMBEDDED_PI_EXTENSION)?;
+                write_file_atomic_with_backup(&dst, EMBEDDED_PI_EXTENSION)?;
                 println!(
                     "  [ok]   Pi (pi.dev): installed {} (run `/reload` inside Pi)",
                     dst.display()
@@ -128,7 +176,7 @@ pub fn run_install(args: &[String]) -> Result<(), String> {
                     continue;
                 }
                 let dst = home.join(".omp/agent/extensions/tokencrunch.ts");
-                write_file_checked(&dst, EMBEDDED_PI_EXTENSION)?;
+                write_file_atomic_with_backup(&dst, EMBEDDED_PI_EXTENSION)?;
                 println!(
                     "  [ok]   Oh-My-Pi (omp): installed {} (run `/reload` inside OMP)",
                     dst.display()
@@ -137,7 +185,7 @@ pub fn run_install(args: &[String]) -> Result<(), String> {
             }
             TargetHarness::Skills => {
                 let dst = home.join(".agents/skills/tokencrunch/SKILL.md");
-                write_file_checked(&dst, EMBEDDED_SKILL_MD)?;
+                write_file_atomic_with_backup(&dst, EMBEDDED_SKILL_MD)?;
                 println!(
                     "  [ok]   Agent Skill: installed {} (works with Grokbot, Orca, Codex, Claude, Pi, agy)",
                     dst.display()
@@ -154,9 +202,11 @@ pub fn run_install(args: &[String]) -> Result<(), String> {
 }
 
 pub fn run_uninstall(args: &[String]) -> Result<(), String> {
+    let scope = ClaudeScope::parse_from_args(args)?;
     let targets = TargetHarness::parse_list(args)?;
-    let home = home_dir().ok_or_else(|| "HOME not set".to_string())?;
-    println!("tokencrunch uninstall:");
+    let home = home_dir().ok_or_else(|| "HOME / USERPROFILE not set".to_string())?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| home.clone());
+    println!("tokencrunch uninstall (claude scope: {scope:?}):");
 
     for t in targets {
         match t {
@@ -172,9 +222,13 @@ pub fn run_uninstall(args: &[String]) -> Result<(), String> {
                 }
             }
             TargetHarness::Claude => {
-                let removed = uninstall_claude(&home)?;
+                let settings_path = scope.settings_path(&home, &cwd);
+                let removed = uninstall_claude_path(&settings_path)?;
                 if removed {
-                    println!("  [ok]   Claude Code: removed tokencrunch hooks from ~/.claude/settings.json");
+                    println!(
+                        "  [ok]   Claude Code: removed tokencrunch hooks from {} (backup saved)",
+                        settings_path.display()
+                    );
                 }
             }
             TargetHarness::Codex => {
@@ -220,18 +274,65 @@ fn resolve_bin_cmd() -> String {
 }
 
 fn cmd_exists(name: &str) -> bool {
-    Command::new("sh")
-        .args(["-c", &format!("command -v {name} >/dev/null 2>&1")])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    #[cfg(windows)]
+    {
+        Command::new("where")
+            .arg(name)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("sh")
+            .args(["-c", &format!("command -v {name} >/dev/null 2>&1")])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
 }
 
-fn write_file_checked(path: &Path, content: &str) -> Result<(), String> {
+/// Hot-install safe writer: creates a timestamped backup of any existing file first,
+/// writes to a sibling temporary file, and atomically renames into place so running
+/// subagents never observe truncated JSON or partial config files.
+fn write_file_atomic_with_backup(path: &Path, content: &str) -> Result<Option<PathBuf>, String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
-    fs::write(path, content).map_err(|e| format!("write {}: {e}", path.display()))
+    let backup = if path.is_file() {
+        let bak_name = format!(
+            "{}.bak.{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("settings"),
+            now_unix()
+        );
+        let bak_path = path.with_file_name(bak_name);
+        fs::copy(path, &bak_path)
+            .map_err(|e| format!("backup {} -> {}: {e}", path.display(), bak_path.display()))?;
+        Some(bak_path)
+    } else {
+        None
+    };
+
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("settings"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, content).map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        // Windows rename-over-existing fallback (still backed up above)
+        let res = fs::write(path, content);
+        let _ = fs::remove_file(&tmp_path);
+        res.map_err(|e2| format!("atomic replace {} failed ({e}; fallback: {e2})", path.display()))?;
+    }
+    Ok(backup)
 }
 
 fn install_agy() -> Result<String, String> {
@@ -267,15 +368,25 @@ fn locate_plugin_root() -> Option<PathBuf> {
     })
 }
 
+#[allow(dead_code)]
 pub fn install_claude(home: &Path, bin: &str) -> Result<String, String> {
-    let settings_path = home.join(".claude/settings.json");
+    install_claude_scoped(home, home, ClaudeScope::User, bin)
+}
+
+pub fn install_claude_scoped(
+    home: &Path,
+    cwd: &Path,
+    scope: ClaudeScope,
+    bin: &str,
+) -> Result<String, String> {
+    let settings_path = scope.settings_path(home, cwd);
     let mut root: Value = fs::read_to_string(&settings_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| json!({}));
 
     let Some(obj) = root.as_object_mut() else {
-        return Err("~/.claude/settings.json is not a JSON object".to_string());
+        return Err(format!("{} is not a JSON object", settings_path.display()));
     };
     let hooks = obj
         .entry("hooks")
@@ -283,17 +394,25 @@ pub fn install_claude(home: &Path, bin: &str) -> Result<String, String> {
         .as_object_mut()
         .ok_or_else(|| "hooks field is not an object".to_string())?;
 
-    let hook_cmd = format!("{bin} claude-hook");
+    let quoted_bin = if bin.contains(' ') {
+        format!("\"{bin}\"")
+    } else {
+        bin.to_string()
+    };
+    let hook_cmd = format!("{quoted_bin} claude-hook");
     upsert_hook_entry(hooks, "PreToolUse", "Bash|Read", &hook_cmd, 10);
-    upsert_hook_entry(hooks, "PostToolUse", "Bash|Edit|Write", &hook_cmd, 5);
+    upsert_hook_entry(hooks, "PostToolUse", "Bash|Edit|Write|MultiEdit", &hook_cmd, 5);
 
-    write_file_checked(
+    let bak = write_file_atomic_with_backup(
         &settings_path,
         &serde_json::to_string_pretty(&root).unwrap_or_default(),
     )?;
 
     let mut note = format!("wired hooks in {}", settings_path.display());
-    if cmd_exists("claude") {
+    if let Some(b) = bak {
+        note.push_str(&format!(" (backup: {})", b.display()));
+    }
+    if scope == ClaudeScope::User && cmd_exists("claude") {
         let _ = Command::new("claude")
             .args(["mcp", "add", "tokencrunch", "--", bin, "mcp"])
             .output();
@@ -302,9 +421,13 @@ pub fn install_claude(home: &Path, bin: &str) -> Result<String, String> {
     Ok(note)
 }
 
+#[allow(dead_code)]
 pub fn uninstall_claude(home: &Path) -> Result<bool, String> {
-    let settings_path = home.join(".claude/settings.json");
-    let Ok(raw) = fs::read_to_string(&settings_path) else {
+    uninstall_claude_path(&home.join(".claude/settings.json"))
+}
+
+pub fn uninstall_claude_path(settings_path: &Path) -> Result<bool, String> {
+    let Ok(raw) = fs::read_to_string(settings_path) else {
         return Ok(false);
     };
     let Ok(mut root) = serde_json::from_str::<Value>(&raw) else {
@@ -323,8 +446,8 @@ pub fn uninstall_claude(home: &Path) -> Result<bool, String> {
         }
     }
     if changed {
-        write_file_checked(
-            &settings_path,
+        write_file_atomic_with_backup(
+            settings_path,
             &serde_json::to_string_pretty(&root).unwrap_or_default(),
         )?;
     }
@@ -360,7 +483,7 @@ pub fn install_codex(home: &Path, bin: &str) -> Result<String, String> {
         &hook_cmd,
         5,
     );
-    write_file_checked(
+    write_file_atomic_with_backup(
         &hooks_path,
         &serde_json::to_string_pretty(&root).unwrap_or_default(),
     )?;
@@ -376,7 +499,7 @@ pub fn install_codex(home: &Path, bin: &str) -> Result<String, String> {
         updated.push_str(&format!(
             "\n# Added by tokencrunch install\n[mcp_servers.tokencrunch]\ncommand = \"{bin}\"\nargs = [\"mcp\"]\n"
         ));
-        write_file_checked(&cfg_path, &updated)?;
+        write_file_atomic_with_backup(&cfg_path, &updated)?;
     }
     Ok(format!("wired {} + {}", hooks_path.display(), cfg_path.display()))
 }
@@ -398,7 +521,7 @@ pub fn uninstall_codex(home: &Path) -> Result<bool, String> {
                 }
             }
             if changed {
-                write_file_checked(
+                write_file_atomic_with_backup(
                     &hooks_path,
                     &serde_json::to_string_pretty(&root).unwrap_or_default(),
                 )?;
@@ -474,6 +597,19 @@ mod tests {
             .unwrap()
             .contains("[mcp_servers.tokencrunch]"));
         assert!(uninstall_codex(&tmp).unwrap());
+
+        // Verify hot-install created a timestamped backup and supports project/local scopes
+        let has_backup = fs::read_dir(tmp.join(".claude"))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("settings.json.bak."));
+        assert!(has_backup, "hot install must create a settings.json.bak.<ts> backup");
+
+        let proj = tmp.join("repo");
+        fs::create_dir_all(&proj).unwrap();
+        install_claude_scoped(&tmp, &proj, ClaudeScope::Local, "tokencrunch").unwrap();
+        assert!(proj.join(".claude/settings.local.json").is_file());
+        assert!(uninstall_claude_path(&proj.join(".claude/settings.local.json")).unwrap());
 
         let _ = fs::remove_dir_all(&tmp);
     }

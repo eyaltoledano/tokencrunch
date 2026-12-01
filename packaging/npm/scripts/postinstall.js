@@ -5,7 +5,7 @@ const https = require("node:https");
 const path = require("node:path");
 const pkg = require("../package.json");
 
-const OS_MAP = { darwin: "darwin", linux: "linux" };
+const OS_MAP = { darwin: "darwin", linux: "linux", win32: "windows" };
 const ARCH_MAP = { arm64: "arm64", x64: "x64" };
 
 const osName = OS_MAP[process.platform];
@@ -15,9 +15,10 @@ if (!osName || !archName) {
   process.exit(0);
 }
 
-const asset = `tokencrunch-${osName}-${archName}`;
+const isWin = process.platform === "win32";
+const asset = `tokencrunch-${osName}-${archName}${isWin ? ".exe" : ""}`;
 const baseUrl = `https://github.com/eyaltoledano/tokencrunch/releases/download/v${pkg.version}`;
-const dst = path.join(__dirname, "..", "bin", "tokencrunch-bin");
+const dst = path.join(__dirname, "..", "bin", isWin ? "tokencrunch-bin.exe" : "tokencrunch-bin");
 
 function download(url, redirects = 5) {
   return new Promise((resolve, reject) => {
@@ -55,7 +56,9 @@ function download(url, redirects = 5) {
     }
     const tmp = `${dst}.tmp.${process.pid}`;
     fs.writeFileSync(tmp, binBuf);
-    fs.chmodSync(tmp, 0o755);
+    if (!isWin) {
+      fs.chmodSync(tmp, 0o755);
+    }
     fs.renameSync(tmp, dst);
   } catch (err) {
     console.warn(`tokencrunch postinstall warning: ${err.message} (build from source with cargo)`);

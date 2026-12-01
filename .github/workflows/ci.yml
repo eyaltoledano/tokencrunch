@@ -15,6 +15,8 @@ jobs:
             cmd: cargo test && cargo check --no-default-features
           - os: macos-15-intel
             cmd: cargo test --no-default-features
+          - os: windows-latest
+            cmd: cargo test && cargo check --no-default-features
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

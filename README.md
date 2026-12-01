@@ -71,6 +71,14 @@ tokencrunch mode hybrid       # or: tokencrunch mode jev
 | **Orca** | Install for your worker harness above (workers in Git worktrees inherit hooks automatically) + register stdio MCP `tokencrunch mcp` in Orca for coordinator queries |
 | **Grokbot** | Register stdio MCP `tokencrunch mcp` and copy [`.agents/skills/tokencrunch`](.agents/skills/tokencrunch/SKILL.md) into `.agents/skills/` (or `~/.agents/skills/`) |
 
+### 4. Verify & Smoke-Test
+```bash
+tokencrunch doctor                                  # confirm v0.7.0, local_onnx: installed, session_active: true
+tokencrunch find src "sandbox" --local --top 2      # test offline BM25 + Ettin-17M search
+tokencrunch stats                                   # check cumulative tokens saved after a session
+```
+> **Handing this repo to an AI agent?** Tell it: *"Install `tokencrunch` from this repo (`cargo install --path .` or `agy plugin install`), run `tokencrunch mode local`, wire up the matching harness row above + `.agents/skills/tokencrunch`, and verify with `tokencrunch doctor`."* Instant off-switch if ever needed: `TOKENCRUNCH_DISABLED=1` or `tokencrunch off <conv-id>`.
+
 ---
 
 ## Everyday CLI (7 Clean Verbs)

@@ -61,11 +61,15 @@ agy-jev-compact mode hybrid       # or: agy-jev-compact mode jev
 *(Want a self-hosted open Jev-style server like **Laya 421M**, **IVE-4B / Ivonnet-0.8B**, or **Qwen3-Reranker**? Point `"baseUrl"` in `~/.gemini/config/agy-jev-compact.json` to your local endpoint — see [docs/local-scorer-and-retune.md](docs/local-scorer-and-retune.md).)*
 
 ### 3. Connect Other Harnesses (Optional)
-- **Claude Code:** `claude --plugin-dir /path/to/agy-jev-compact` (+ `claude mcp add jev-compact -- agy-jev-compact mcp`)
-- **Codex:** `codex mcp add jev-compact -- agy-jev-compact mcp` + `cp codex/hooks.json ~/.codex/hooks.json`
-- **Pi (`pi.dev`):** `cp pi-extension/agy-jev-compact.ts ~/.pi/agent/extensions/` then `/reload`
-- **Oh-My-Pi (`omp`):** `cp pi-extension/agy-jev-compact.ts ~/.omp/agent/extensions/` then `/reload`
-- **Orca / Grokbot / any MCP agent:** add stdio MCP `agy-jev-compact mcp` and copy [`.agents/skills/jev-compact`](.agents/skills/jev-compact/SKILL.md) into `.agents/skills/`
+
+| Harness | How to use |
+| --- | --- |
+| **Claude Code** | `claude --plugin-dir /path/to/agy-jev-compact` and `claude mcp add jev-compact -- agy-jev-compact mcp` |
+| **Codex** | `codex mcp add jev-compact -- agy-jev-compact mcp` and `cp codex/hooks.json ~/.codex/hooks.json` |
+| **Pi (`pi.dev`)** | `cp pi-extension/agy-jev-compact.ts ~/.pi/agent/extensions/` then run `/reload` *(gets distill, loop guard, live `context` pruning & `jev_query`)* |
+| **Oh-My-Pi (`omp`)** | `cp pi-extension/agy-jev-compact.ts ~/.omp/agent/extensions/` then run `/reload` *(same zero-import extension — full distill, loop guard, live `context` pruning & `jev_query`)* |
+| **Orca** | Install for your worker harness above (workers in Git worktrees inherit hooks automatically) + register stdio MCP `agy-jev-compact mcp` in Orca for coordinator queries |
+| **Grokbot** | Register stdio MCP `agy-jev-compact mcp` and copy [`.agents/skills/jev-compact`](.agents/skills/jev-compact/SKILL.md) into `.agents/skills/` (or `~/.agents/skills/`) |
 
 ---
 

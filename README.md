@@ -1,83 +1,103 @@
-# agy-jev-compact
+<div align="center">
+  <img src="assets/logo.svg" width="64" height="64" alt="agy-jev-compact" />
+  <h1>agy-jev-compact</h1>
+  <p><strong>2.3 MB Rust context optimizer, Code Mode MCP, and Jev verbatim compactor for Antigravity (<code>agy</code>) &amp; Claude Code.</strong></p>
+  <p>Stop tool bloat before it enters your context window. Stretch your token quota. Never end your session.</p>
+</div>
 
-Ultra-fast, 2 MB Rust context bloat reducer, **Jev** verbatim anchor compactor, and Context Bloat X-Ray for **Google Antigravity (`agy`)** — with multi-harness CLI support for **Claude Code** and **Codex** transcripts.
+---
 
-Never ends your session. Never touches your clipboard. Keeps your prompt KV cache lean from turn 1.
+## Features & Measured Performance
 
-## What it does
+All hooks run locally in Rust (**~2 ms** hot path, O(1) as sessions grow) and pair with [TypeSafe Jev](https://typesafe.ai) (`jev-latest`) for verbatim relevance decisions instead of lossy summaries.
 
-1. **Streaming `run_command` Output Distiller (`PreToolUse`)**
-   - Uses your shell (`zsh` on macOS, `bash`/`sh` elsewhere), preserves exact exit codes (including Unix signals `128+sig`), and spills outputs `>= 4 KB` verbatim to `<artifactDir>/scratch/cmd-logs/step-<N>.log`.
-   - Auto-detects `git diff` (file/hunk line map + conflict markers), `rg`/`grep -n` (grouped by file), and build/test runs (verbatim errors with `L<start>-L<end>` coordinates + `── failing tests ──` header + grouped warnings).
-   - Zero-dep zero-alloc **Okapi BM25 finder** (`agy-jev-compact find <log> "<query>"`): ~10 ms on a 5 MB / 100k-line log.
-   - Custom per-repo rules via `.agy-jev-compact.json` (`errorPatterns`, `noisePatterns`, `skipCommands`, `cmdDistillMinBytes`).
+| Feature | What it does | Measured result *(Apple M4 Max)* |
+| --- | --- | --- |
+| **Streaming Command Distiller** | Spills `run_command` / `Bash` logs `>= 4 KB` verbatim to disk; returns errors with exact `L<start>-L<end>` lines, failing test names, `git diff` hunk maps, and grouped `rg`/`grep` hits. | **387.5 KB → 1.9 KB** (**99.5% saved**, ~98.7k tokens) in **14.2 ms** |
+| **Zero-Alloc BM25 + Jev Log Finder** | Search any spilled log with `find <log> "<query>"` (add `--jev` for semantic rerank). | **10.6 ms** median on a **5.1 MB / 100,000-line** log |
+| **Proactive `read_file` Narrower** | Narrows large un-ranged file reads (`> 300 lines`) via an offline `<1 ms` symbol fast path or Jev semantic block scoring. Skips whole-file reviews. | **2.32 ms** offline (`1–1000 → 505–575`, **93% saved**) |
+| **Code Mode MCP (`jev_query`, `code_exec`)** | Lazy-loaded (`0` startup tokens). Replaces 10 sequential file-read turns with 1 multi-file BM25+Jev query or local script. | **120 ms** across 12 Rust files (`jev=0.95`); **2.3–3.3x faster** E2E agent turns |
+| **200k-Token Jev Verbatim Anchors** | O(1) tail-byte monitor (~2.4 ms). At 200k tokens, scores all tool calls concurrently with Jev and writes `jev-anchors.md` for in-place `/compact`. | **225 tool calls (1.05M chars) scored in 344 ms** (**96% reduction**) |
+| **Retry-Loop Breaker** | Blocks a 3rd identical failing command with zero file edits in between; resets automatically on edit or success. | Prevents 30–50k token spin loops |
+| **Multi-Harness Context X-Ray** | `xray` ranks heaviest tool calls across **Antigravity, Claude Code, and Codex** `.jsonl` transcripts. | Auto-detects format; zero setup |
 
-2. **Proactive `read_file` Range Narrowing (`PreToolUse`)**
-   - On un-ranged `read_file` calls targeting large files (`> 300 lines`):
-     - **<1 ms local symbol fast path** (zero network, works offline) when the prompt names a rare symbol in a tight span.
-     - **Jev semantic narrowing** (`noul` scoring over ~60-line structural outlines, cached by `mtime+size`) for conceptual queries.
-     - Automatically bypassed on whole-file review prompts (`"entire file"`, `"audit"`, `"line by line"`).
+---
 
-3. **Retry-Loop Breaker (`PreToolUse` + `PostToolUse`)**
-   - Stops an agent from burning tokens on 3+ identical failing `run_command` calls in a row with zero file edits in between. Resets automatically after any `edit_file` / `write_file` or a successful run.
+## Install
 
-4. **200k-Token Jev Verbatim Anchor Compaction (`PostInvocation` + `/jev-compact`)**
-   - **O(1) tail-byte monitor (~2.4 ms)**: scans only the tail of `transcript.jsonl`.
-   - At `200,000` tokens, runs the exact `fast-jev-compaction` Jev scoring algorithm (`https://api.typesafe.ai/v1/systemone`, `jev-latest`, concurrent `noul` batching, 6-stage state fitter), saves verbatim kept outputs/paths/errors to `<artifactDir>/jev-anchors.md`, and shows a **0-token** inline banner with the in-place `/compact` command.
-
-5. **Code Mode MCP Server (`agy-jev-compact mcp`, lazy-loaded = 0 startup tokens)**
-   - **`jev_query`**: BM25 recall across up to 250 files/logs + Jev semantic rerank in **1 tool call** instead of 10 sequential `read_file` turns.
-   - **`code_exec`**: runs a short Python/Node/sh script locally so intermediate data stays in script memory and only distilled output enters context.
-
-6. **Context Bloat X-Ray & Savings Stats (`xray`, `stats`, `doctor`, `init`)**
-   - `agy-jev-compact xray <conv-id|path>` ranks the heaviest tool calls across **Antigravity, Claude Code, or Codex** transcripts (`--format auto|agy|claude|codex`).
-
-## Quickstart
-
-### From GitHub (Antigravity Plugin)
+### Antigravity (`agy`)
 ```bash
-agy plugin install https://github.com/<owner>/agy-jev-compact
+agy plugin install https://github.com/eyaltoledano/agy-jev-compact
 ```
+The bundled launcher caches the verified GitHub Release binary (`SHA256SUMS.txt`) on first run, or builds locally with `cargo`.
 
-### Local build & one-command setup
+### From source / one-command setup
 ```bash
-cargo build --release
+git clone https://github.com/eyaltoledano/agy-jev-compact
+cd agy-jev-compact && cargo build --release
 ./target/release/agy-jev-compact init
 ```
 
-### Per-session control
-- **Disable for one session**: `AGY_JEV_DISABLED=1 agy` (or `agy-jev-compact disable "$ANTIGRAVITY_CONVERSATION_ID"`)
-- **Dormant globally, opt-in per session**: set `{"optInOnly": true}` in `~/.gemini/config/agy-jev-compact.json`, then either launch with `AGY_JEV_ENABLED=1 agy` or enable an already-open session via `agy-jev-compact enable "$ANTIGRAVITY_CONVERSATION_ID"`.
-
-### Claude Code drop-in plugin
-The same repo includes `.claude-plugin/plugin.json` and `claude-hooks/hooks.json` (`Bash` distiller + loop guard + `Read` narrower):
+### Claude Code (optional drop-in)
 ```bash
 claude --plugin-dir /path/to/agy-jev-compact
 ```
 
+---
+
+## API Key
+
+Add your TypeSafe key once (only needed for Jev semantic narrowing, `find --jev`, `jev_query`, and 200k anchors — the distiller, BM25, local symbol narrower, loop guard, and `xray` all work **100% offline**):
+
+```bash
+echo 'TYPESAFE_API_KEY=your_key' > ~/.gemini/config/agy-jev-compact.env
+chmod 600 ~/.gemini/config/agy-jev-compact.env
+```
+Also auto-discovers `TYPESAFE_API_KEY` / `JEV_API_KEY` from your shell env, workspace `.env`, `~/.typesafe_key`, or `~/.claude/settings.json`.
+
+---
+
+## Per-Session Control & Safety
+
+- **Kill switch (1 session):** `AGY_JEV_DISABLED=1 agy`
+- **Dormant globally, opt-in per session:** set `{"optInOnly": true}` in `~/.gemini/config/agy-jev-compact.json`, then run:
+  - `AGY_JEV_ENABLED=1 agy` *(new session)*, or
+  - `agy-jev-compact enable <conversation-id>` *(already-open session)*
+
+---
+
 ## CLI
 
 ```bash
-agy-jev-compact init [--api-key KEY]
-agy-jev-compact doctor
-agy-jev-compact xray <conv-id|transcript.jsonl> [--top 10] [--format auto|agy|claude|codex]
-agy-jev-compact status <conv-id|transcript.jsonl>
-agy-jev-compact stats [conv-id] [--json]
-agy-jev-compact compact <conv-id|transcript.jsonl> --anchors-out jev-anchors.md
-agy-jev-compact exec --spill /tmp/build.log -- cargo test
-agy-jev-compact find /tmp/build.log "error mismatched types" --top 5
+agy-jev-compact doctor                                     # verify binary, key, shell, config
+agy-jev-compact xray <conv-id|transcript.jsonl> [--top 10] # rank heaviest tool calls (agy/claude/codex)
+agy-jev-compact stats [conv-id]                            # cumulative tokens saved
+agy-jev-compact compact <conv-id> --anchors-out anchors.md # run Jev verbatim anchor scoring
+agy-jev-compact find <spill.log> "<query>" [--jev]         # BM25 (+ optional Jev) log search
+agy-jev-compact enable|disable <conv-id>                   # toggle hooks for one session
 ```
 
-## Per-repo `.agy-jev-compact.json` (optional)
+<details>
+<summary>Optional global config (<code>~/.gemini/config/agy-jev-compact.json</code>) &amp; per-repo rules (<code>.agy-jev-compact.json</code>)</summary>
 
 ```json
 {
-  "cmdDistillMinBytes": 4096,
+  "optInOnly": false,
   "compactAtTokens": 200000,
+  "cmdDistillMinBytes": 4096,
+  "readNarrowMinLines": 300,
   "enableLoopGuard": true,
   "loopGuardMaxFailures": 2,
-  "errorPatterns": ["METAL_SHADER_ERR", "VALIDATION_FAILED"],
-  "noisePatterns": ["[ninja]", "Linking CXX"],
-  "skipCommands": ["my-custom-json-tool"]
+  "errorPatterns": ["CUSTOM_FATAL"],
+  "noisePatterns": ["[ninja]"],
+  "skipCommands": ["my-json-cli"]
 }
 ```
+
+</details>
+
+---
+
+## License
+
+MIT — inspired by [fast-jev-compaction](https://github.com/tamaratran/fast-jev-compaction).

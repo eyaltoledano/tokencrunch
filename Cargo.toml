@@ -2,9 +2,10 @@
 name = "agy-jev-compact"
 version = "0.1.0"
 edition = "2021"
-description = "Ultra-fast Rust context bloat reducer & Jev verbatim compactor plugin for Google Antigravity (agy)"
+description = "Ultra-fast Rust context bloat reducer, Code Mode MCP, and Jev verbatim anchor compactor for Google Antigravity (agy)"
 license = "MIT"
-repository = "https://github.com/shenron/agy-jev-compact"
+repository = "https://github.com/eyaltoledano/agy-jev-compact"
+homepage = "https://github.com/eyaltoledano/agy-jev-compact"
 keywords = ["antigravity", "agy", "jev", "compaction", "llm"]
 categories = ["command-line-utilities", "development-tools"]
 

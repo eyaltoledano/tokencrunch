@@ -2,14 +2,19 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "local-onnx")]
+use std::time::Instant;
 
 use crate::config::plugin_data_dir;
 
 pub const MODEL_REPO: &str = "cross-encoder/ettin-reranker-17m-v1";
 pub const MODEL_DIR_NAME: &str = "ettin-reranker-17m-v1";
+#[allow(dead_code)]
 const HIDDEN_DIM: usize = 256;
+#[allow(dead_code)]
 const MAX_SEQ_LEN: usize = 512;
+#[allow(dead_code)]
 const BATCH_SIZE: usize = 16;
 
 #[derive(Debug, Clone)]
@@ -102,29 +107,35 @@ pub fn score_docs_if_available(query: &str, docs: &[String]) -> Option<Vec<f64>>
     rr.score_pairs(query, docs).ok()
 }
 
-/// Fuses Ettin-17M semantic cross-encoder probability `p_sem` with structural signals
-/// from the 16-feature vector (`x`) and 128B logistic prediction (`base`).
+/// Fuses Ettin-17M semantic cross-encoder probability `p_sem` with calibrated structural
+/// adjustments from the 16-feature vector (`x`), preserving 0-false-drop safety on active
+/// unresolved errors while dropping stale superseded/irrelevant calls cleanly.
 pub fn fuse_semantic_and_structural(
     p_sem: f64,
     x: &[f32; crate::scorer::NUM_FEATURES],
-    base: (f64, f64),
+    _base: (f64, f64),
 ) -> (f64, f64) {
+    let recency = x[1] as f64;
     let is_unresolved_err = x[3] > 0.5;
     let is_resolved_err = x[4] > 0.5;
     let is_superseded_read = x[5] > 0.5;
+    let path_active = x[10] as f64;
     let log_size = x[13] as f64;
 
     if is_unresolved_err {
-        return (p_sem.max(0.85), p_sem.max(0.80));
+        return (p_sem.max(0.88), p_sem.max(0.85));
     }
     if is_resolved_err {
-        return ((p_sem * 0.35).clamp(0.0, 1.0), (p_sem * 0.20).clamp(0.0, 1.0));
+        return ((p_sem * 0.30).clamp(0.0, 1.0), (p_sem * 0.15).clamp(0.0, 1.0));
     }
     if is_superseded_read {
-        return ((p_sem * 0.45).clamp(0.0, 1.0), (p_sem * 0.25).clamp(0.0, 1.0));
+        return ((p_sem * 0.35).clamp(0.0, 1.0), (p_sem * 0.15).clamp(0.0, 1.0));
     }
-    let kc = (0.75 * p_sem + 0.25 * base.0).clamp(0.0, 1.0);
-    let kr = (0.70 * p_sem + 0.30 * base.1 - 0.12 * log_size).clamp(0.0, 1.0);
+
+    let recency_adj = 0.08 * (recency - 0.5);
+    let active_adj = 0.05 * path_active;
+    let kc = (p_sem + recency_adj + active_adj).clamp(0.0, 1.0);
+    let kr = (p_sem * 0.90 + recency_adj + active_adj - 0.10 * log_size).clamp(0.0, 1.0);
     (kc, kr)
 }
 
@@ -188,6 +199,7 @@ pub fn remove_model() -> Result<bool, String> {
 }
 
 /// Minimal zero-dependency safetensors F32 reader for the 265 KB Ettin classification head.
+#[allow(dead_code)]
 fn load_safetensors_f32(path: &Path) -> Result<HashMap<String, Vec<f32>>, String> {
     let raw = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     if raw.len() < 8 {
@@ -237,6 +249,7 @@ fn load_safetensors_f32(path: &Path) -> Result<HashMap<String, Vec<f32>>, String
 
 /// Exact SentenceTransformers v5 classification head for `cross-encoder/ettin-reranker-17m-v1`:
 /// CLS pool (256) -> Dense1 (256x256, GELU) -> LayerNorm (256) -> Dense2 (256->1 + bias) -> sigmoid.
+#[allow(dead_code)]
 pub struct ClassifierHead {
     w1: Vec<f32>, // [256 * 256] row-major
     norm_w: Vec<f32>,
@@ -245,6 +258,7 @@ pub struct ClassifierHead {
     b2: f32,
 }
 
+#[allow(dead_code)]
 impl ClassifierHead {
     pub fn load_from_dir(dir: &Path) -> Result<Self, String> {
         let mut d1 = load_safetensors_f32(&dir.join("head_dense1.safetensors"))?;
@@ -287,8 +301,8 @@ impl ClassifierHead {
 
     /// Calibrates raw Ettin-17M MSE teacher-scale score (~0..14) to probability `[0, 1]`.
     pub fn calibrate_score(raw: f64) -> f64 {
-        // Distilled via MSELoss from mxbai-rerank-large-v2 (irrelevant ~2..6, relevant ~8..13)
-        sigmoid((raw - 7.5) / 1.5)
+        // Distilled via MSELoss from mxbai-rerank-large-v2 (irrelevant ~2..7, relevant ~9..13)
+        sigmoid((raw - 8.2) / 1.5)
     }
 
     pub fn score_cls(&self, h: &[f32]) -> (f64, f64) {
@@ -327,12 +341,14 @@ impl ClassifierHead {
     }
 }
 
+#[allow(dead_code)]
 #[inline]
 fn gelu_exact(x: f32) -> f32 {
     0.5 * x * (1.0 + erf_approx((x as f64) * std::f64::consts::FRAC_1_SQRT_2) as f32)
 }
 
 /// Abramowitz & Stegun 7.1.26 error function approximation (max error < 1.5e-7).
+#[allow(dead_code)]
 #[inline]
 fn erf_approx(x: f64) -> f64 {
     let sign = if x < 0.0 { -1.0 } else { 1.0 };
@@ -346,6 +362,7 @@ fn erf_approx(x: f64) -> f64 {
     sign * y
 }
 
+#[allow(dead_code)]
 #[inline]
 fn sigmoid(z: f64) -> f64 {
     1.0 / (1.0 + (-z.clamp(-20.0, 20.0)).exp())

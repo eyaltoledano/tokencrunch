@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
@@ -1230,4 +1230,238 @@ mod tests {
         assert_eq!(res.stats.pinned, 1);
         assert!(res.stats.reduction_ratio() > 0.35);
     }
+
+    #[test]
+    fn prunes_stale_pi_tool_results_preserving_tool_call_ids() {
+        let mut raw_msgs = vec![
+            json!({"role": "user", "content": "Fix NaN crash in src/solver.rs"}),
+            json!({
+                "role": "assistant",
+                "content": [{"type": "toolCall", "id": "tc1", "name": "read", "arguments": {"path": "src/old.rs"}}]
+            }),
+            json!({
+                "role": "toolResult",
+                "toolCallId": "tc1",
+                "toolName": "read",
+                "isError": false,
+                "content": [{"type": "text", "text": "x".repeat(4000)}]
+            }),
+            json!({
+                "role": "assistant",
+                "content": [{"type": "toolCall", "id": "tc2", "name": "read", "arguments": {"path": "src/old.rs"}}]
+            }),
+            json!({
+                "role": "toolResult",
+                "toolCallId": "tc2",
+                "toolName": "read",
+                "isError": false,
+                "content": [{"type": "text", "text": "y".repeat(400)}]
+            }),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "ok"}]}),
+            json!({"role": "user", "content": "check solver"}),
+        ];
+        let res = prune_pi_context(&mut raw_msgs, None, ScorerMode::Local, 2, 250).unwrap();
+        assert!(res.pruned_results >= 1, "superseded read should be pruned");
+        assert!(res.chars_after < res.chars_before);
+        // toolCallId pairing must remain intact
+        assert_eq!(raw_msgs[2]["toolCallId"], "tc1");
+        assert!(raw_msgs[2]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[pruned by agy-jev-compact"));
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct PruneContextResult {
+    pub pruned: bool,
+    pub pruned_results: usize,
+    pub chars_before: usize,
+    pub chars_after: usize,
+    pub elapsed_ms: u64,
+}
+
+/// Live context pruner for harnesses that expose a mutable `context` hook (e.g. Pi `pi.dev`).
+/// Converts raw Pi `AgentMessage` JSON array into internal `Message`s, scores older tool calls
+/// with Ettin-17M / 128B / Jev, and replaces only bulky dropped `toolResult` bodies in-place
+/// with a 1-line stub — preserving every `toolCallId` pair for strict Anthropic/OpenAI/Gemini APIs.
+pub fn prune_pi_context(
+    raw_messages: &mut [Value],
+    asker: Option<&dyn JevAsker>,
+    mode: ScorerMode,
+    keep_recent_messages: usize,
+    min_result_chars: usize,
+) -> Result<PruneContextResult, String> {
+    let t0 = Instant::now();
+    let chars_before: usize = raw_messages
+        .iter()
+        .map(|v| serde_json::to_string(v).map(|s| s.len()).unwrap_or(0))
+        .sum();
+
+    let mut internal: Vec<Message> = Vec::with_capacity(raw_messages.len());
+    for (idx, v) in raw_messages.iter().enumerate() {
+        let role_str = v.get("role").and_then(|x| x.as_str()).unwrap_or("");
+        match role_str {
+            "user" => {
+                let text = extract_pi_text(v.get("content"));
+                internal.push(Message {
+                    role: Role::User,
+                    text,
+                    tool_uses: vec![],
+                    tool_results: vec![],
+                    step_index: Some(idx),
+                });
+            }
+            "assistant" => {
+                let mut text_parts = Vec::new();
+                let mut tool_uses = Vec::new();
+                if let Some(arr) = v.get("content").and_then(|c| c.as_array()) {
+                    for b in arr {
+                        let bt = b.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                        if bt == "text" {
+                            if let Some(t) = b.get("text").and_then(|x| x.as_str()) {
+                                text_parts.push(t.to_string());
+                            }
+                        } else if bt == "toolCall" || bt == "tool_use" {
+                            let id = b
+                                .get("id")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let tool = b
+                                .get("name")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("tool")
+                                .to_string();
+                            let input = b
+                                .get("arguments")
+                                .or_else(|| b.get("input"))
+                                .cloned()
+                                .unwrap_or(Value::Object(Default::default()));
+                            tool_uses.push(ToolUse {
+                                tool_use_id: id,
+                                tool,
+                                input,
+                                text: None,
+                                is_error: false,
+                            });
+                        }
+                    }
+                } else {
+                    let t = extract_pi_text(v.get("content"));
+                    if !t.is_empty() {
+                        text_parts.push(t);
+                    }
+                }
+                internal.push(Message {
+                    role: Role::Assistant,
+                    text: text_parts.join("\n"),
+                    tool_uses,
+                    tool_results: vec![],
+                    step_index: Some(idx),
+                });
+            }
+            "toolResult" => {
+                let tid = v
+                    .get("toolCallId")
+                    .or_else(|| v.get("tool_use_id"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let is_err = v.get("isError").and_then(|x| x.as_bool()).unwrap_or(false);
+                let text = extract_pi_text(v.get("content"));
+                internal.push(Message {
+                    role: Role::User,
+                    text: String::new(),
+                    tool_uses: vec![],
+                    tool_results: vec![ToolResult {
+                        tool_use_id: tid,
+                        text,
+                        is_error: is_err,
+                    }],
+                    step_index: Some(idx),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let opts = CompactOptions {
+        preserve_recent_messages: keep_recent_messages,
+        ..Default::default()
+    };
+    let comp = compact_with_mode(&internal, asker, &opts, mode)?;
+
+    let mut drop_ids: HashMap<String, String> = HashMap::new();
+    for d in &comp.decisions {
+        if matches!(d.action, CallAction::DropCall | CallAction::DropResult) {
+            drop_ids.insert(d.tool_use_id.clone(), d.tool.clone());
+        }
+    }
+
+    let mut pruned_results = 0usize;
+    let keep_tail_from = raw_messages.len().saturating_sub(keep_recent_messages);
+    for (idx, v) in raw_messages.iter_mut().enumerate() {
+        if idx >= keep_tail_from {
+            break;
+        }
+        if v.get("role").and_then(|x| x.as_str()) != Some("toolResult") {
+            continue;
+        }
+        let tid = v
+            .get("toolCallId")
+            .or_else(|| v.get("tool_use_id"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let Some(tool_name) = drop_ids.get(&tid) else {
+            continue;
+        };
+        let cur_text = extract_pi_text(v.get("content"));
+        if cur_text.len() < min_result_chars || cur_text.starts_with("[pruned by agy-jev-compact") {
+            continue;
+        }
+        let stub = format!(
+            "[pruned by agy-jev-compact · {tool_name} ({} chars) · older irrelevant output dropped]",
+            cur_text.len()
+        );
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("content".to_string(), json!([{"type": "text", "text": stub}]));
+            pruned_results += 1;
+        }
+    }
+
+    let chars_after: usize = raw_messages
+        .iter()
+        .map(|v| serde_json::to_string(v).map(|s| s.len()).unwrap_or(0))
+        .sum();
+
+    Ok(PruneContextResult {
+        pruned: pruned_results > 0,
+        pruned_results,
+        chars_before,
+        chars_after,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+    })
+}
+
+fn extract_pi_text(content: Option<&Value>) -> String {
+    let Some(c) = content else {
+        return String::new();
+    };
+    if let Some(s) = c.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = c.as_array() {
+        let mut parts = Vec::new();
+        for b in arr {
+            if b.get("type").and_then(|x| x.as_str()) == Some("text") {
+                if let Some(t) = b.get("text").and_then(|x| x.as_str()) {
+                    parts.push(t);
+                }
+            }
+        }
+        return parts.join("\n");
+    }
+    String::new()
 }

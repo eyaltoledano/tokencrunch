@@ -55,14 +55,16 @@ fn main() -> ExitCode {
         "find" => run_find(&args[1..]),
         "query" => run_query(&args[1..]),
         "compact" => run_compact(&args[1..]),
+        "prune-context" => run_prune_context(&args[1..]),
         "status" => run_status(&args[1..]),
         "stats" => run_stats(&args[1..]),
         "xray" => run_xray(&args[1..]),
-        "enable" => run_toggle(&args[1..], true),
-        "disable" => run_toggle(&args[1..], false),
+        "enable" | "on" => run_toggle(&args[1..], true),
+        "disable" | "off" => run_toggle(&args[1..], false),
+        "mode" => run_mode(&args[1..]),
         "train" => run_train(&args[1..]),
         "model" => run_model(&args[1..]),
-        "init" => run_init(&args[1..]),
+        "init" | "setup" => run_init(&args[1..]),
         "doctor" => run_doctor(),
         "version" | "--version" | "-V" => {
             println!("agy-jev-compact {VERSION}");
@@ -262,12 +264,13 @@ fn run_query(args: &[String]) -> ExitCode {
 
 fn run_find(args: &[String]) -> ExitCode {
     if args.len() < 2 {
-        eprintln!("usage: agy-jev-compact find <log-path> <query> [--top <n>] [--jev]");
+        eprintln!("usage: agy-jev-compact find <log-file|dir> <query> [--top <n>] [--ext rs,ts] [--jev|--local]");
         return ExitCode::from(2);
     }
     let path = PathBuf::from(&args[0]);
     let mut top_k = 5usize;
-    let mut use_jev = false;
+    let mut use_jev: Option<bool> = None;
+    let mut ext: Option<String> = None;
     let mut query_parts: Vec<&str> = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -276,8 +279,14 @@ fn run_find(args: &[String]) -> ExitCode {
                 top_k = n.max(1);
             }
             i += 2;
+        } else if args[i] == "--ext" && i + 1 < args.len() {
+            ext = Some(args[i + 1].clone());
+            i += 2;
         } else if args[i] == "--jev" {
-            use_jev = true;
+            use_jev = Some(true);
+            i += 1;
+        } else if args[i] == "--local" || args[i] == "--no-jev" {
+            use_jev = Some(false);
             i += 1;
         } else {
             query_parts.push(&args[i]);
@@ -285,8 +294,22 @@ fn run_find(args: &[String]) -> ExitCode {
         }
     }
     let query = query_parts.join(" ");
+
+    // Unified search: if arg 1 is a directory, run Code Mode multi-file query directly!
+    if path.is_dir() {
+        let mut q_args = vec![query, "--dir".to_string(), args[0].clone(), "--top".to_string(), top_k.to_string()];
+        if let Some(e) = ext {
+            q_args.push("--ext".to_string());
+            q_args.push(e);
+        }
+        if use_jev == Some(false) {
+            q_args.push("--no-jev".to_string());
+        }
+        return run_query(&q_args);
+    }
+
     let cfg = Config::load(None);
-    let client = if use_jev {
+    let client = if use_jev.unwrap_or(false) {
         cfg.api_key
             .as_ref()
             .map(|k| JevClient::new(k.clone(), Some(cfg.model.clone()), Some(cfg.base_url.clone())))
@@ -333,6 +356,18 @@ fn run_compact(args: &[String]) -> ExitCode {
             "--scorer" if i + 1 < args.len() => {
                 scorer_override = Some(ScorerMode::parse_str(&args[i + 1]));
                 i += 2;
+            }
+            "--local" => {
+                scorer_override = Some(ScorerMode::Local);
+                i += 1;
+            }
+            "--hybrid" => {
+                scorer_override = Some(ScorerMode::Hybrid);
+                i += 1;
+            }
+            "--jev" => {
+                scorer_override = Some(ScorerMode::Jev);
+                i += 1;
             }
             "--json" => {
                 as_json = true;
@@ -1100,6 +1135,151 @@ fn spearman_corr(pairs: &[(f64, f64)]) -> f64 {
     if denom > 0.0 { num / denom } else { 0.0 }
 }
 
+fn run_prune_context(args: &[String]) -> ExitCode {
+    let mut keep_recent = 8usize;
+    let mut min_result_chars = 300usize;
+    let mut scorer_override: Option<ScorerMode> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--keep-recent" if i + 1 < args.len() => {
+                if let Ok(n) = args[i + 1].parse::<usize>() {
+                    keep_recent = n.max(2);
+                }
+                i += 2;
+            }
+            "--min-chars" if i + 1 < args.len() => {
+                if let Ok(n) = args[i + 1].parse::<usize>() {
+                    min_result_chars = n.max(64);
+                }
+                i += 2;
+            }
+            "--scorer" if i + 1 < args.len() => {
+                scorer_override = Some(ScorerMode::parse_str(&args[i + 1]));
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let mut input = String::new();
+    use std::io::Read;
+    if io::stdin().read_to_string(&mut input).is_err() {
+        return ExitCode::from(1);
+    }
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return ExitCode::from(2);
+    }
+    let mut raw_messages: Vec<serde_json::Value> = match serde_json::from_str(trimmed) {
+        Ok(serde_json::Value::Array(arr)) => arr,
+        Ok(serde_json::Value::Object(mut obj)) => match obj.remove("messages") {
+            Some(serde_json::Value::Array(arr)) => arr,
+            _ => return ExitCode::from(2),
+        },
+        _ => return ExitCode::from(2),
+    };
+
+    let cwd = env::current_dir().ok();
+    let cfg = Config::load(cwd.as_deref());
+    let mode = scorer_override.unwrap_or(ScorerMode::Local);
+    let client = if mode != ScorerMode::Local {
+        cfg.api_key
+            .as_ref()
+            .map(|k| JevClient::new(k.clone(), Some(cfg.model.clone()), Some(cfg.base_url.clone())))
+    } else {
+        None
+    };
+    let asker: Option<&dyn jev::JevAsker> = client.as_ref().map(|c| c as &dyn jev::JevAsker);
+
+    match compact::prune_pi_context(
+        &mut raw_messages,
+        asker,
+        mode,
+        keep_recent,
+        min_result_chars,
+    ) {
+        Ok(rep) => {
+            let out = serde_json::json!({
+                "pruned": rep.pruned,
+                "pruned_results": rep.pruned_results,
+                "chars_before": rep.chars_before,
+                "chars_after": rep.chars_after,
+                "elapsed_ms": rep.elapsed_ms,
+                "messages": raw_messages,
+            });
+            println!("{}", serde_json::to_string(&out).unwrap_or_default());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("prune-context: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_mode(args: &[String]) -> ExitCode {
+    let Some(home) = config::home_dir() else {
+        eprintln!("HOME not set");
+        return ExitCode::from(1);
+    };
+    let cfg_path = home.join(".gemini/config/agy-jev-compact.json");
+    if args.is_empty() {
+        let cfg = Config::load(None);
+        let st = rerank::status();
+        println!("Current scorer mode: {}", cfg.scorer_mode);
+        println!(
+            "  local Ettin-17M: {}",
+            if st.installed { "installed" } else { "not downloaded (run `agy-jev-compact model pull`)" }
+        );
+        println!(
+            "  TYPESAFE_API_KEY: {}",
+            if cfg.api_key.is_some() { "configured" } else { "not set" }
+        );
+        println!("Switch with: agy-jev-compact mode local | hybrid | jev");
+        return ExitCode::SUCCESS;
+    }
+
+    let raw = args[0].to_ascii_lowercase();
+    let mode = match raw.as_str() {
+        "local" | "offline" => "local",
+        "hybrid" | "auto" => "hybrid",
+        "jev" | "cloud" | "api" => "jev",
+        other => {
+            eprintln!("unknown mode '{other}' — use: local | hybrid | jev");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut obj: serde_json::Map<String, serde_json::Value> = std::fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    obj.insert("scorerMode".to_string(), serde_json::Value::String(mode.to_string()));
+    if let Some(parent) = cfg_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(e) = std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&obj).unwrap_or_default(),
+    ) {
+        eprintln!("failed writing {}: {e}", cfg_path.display());
+        return ExitCode::from(1);
+    }
+    println!("Set scorerMode = \"{mode}\" in {}", cfg_path.display());
+
+    if (mode == "local" || mode == "hybrid") && !rerank::status().installed {
+        println!("Local Ettin-17M ONNX model not cached yet — pulling (~21 MB)...");
+        if let Err(e) = rerank::pull_model(true) {
+            eprintln!("model pull skipped ({e}); will use 128B structural scorer until pulled.");
+        }
+    }
+    if mode == "jev" && Config::load(None).api_key.is_none() {
+        eprintln!("Note: TYPESAFE_API_KEY is not set yet. Run `agy-jev-compact setup` to add it.");
+    }
+    ExitCode::SUCCESS
+}
+
 fn run_doctor() -> ExitCode {
     let cwd = env::current_dir().ok();
     let cfg = Config::load(cwd.as_deref());
@@ -1170,28 +1350,25 @@ fn run_doctor() -> ExitCode {
 
 fn print_help() {
     println!(
-        "agy-jev-compact {VERSION} — Ultra-fast Rust context bloat reducer & Jev compactor for Antigravity\n\
+        "agy-jev-compact {VERSION} — Fast Rust context optimizer & offline/Jev compactor\n\
          \n\
-         USAGE:\n\
-           agy-jev-compact hook                                      Run as Antigravity lifecycle hook (stdin JSON)\n\
-           agy-jev-compact claude-hook | codex-hook                  Run as Claude Code or Codex Pre/PostToolUse hook\n\
-           agy-jev-compact mcp                                       Start stdio Code-Mode MCP server (jev_query, code_exec)\n\
-           agy-jev-compact exec [--spill <path>] [--min-bytes N] -- <cmd>\n\
-                                                                     Run command and distill bulky output\n\
-           agy-jev-compact distill [--spill <path>] [--min-bytes N]  Distill stdin stream (for Pi tool_result / pipes)\n\
-           agy-jev-compact find <log-path> <query> [--top N] [--jev] BM25 (+ optional Jev rerank) log search\n\
-           agy-jev-compact query <question> [--dir P] [--ext ...]    Code-Mode multi-file BM25 + Jev search\n\
-           agy-jev-compact compact <path|conv-id> [--anchors-out P] [--json]\n\
-                                                                     Score transcript with Jev & emit verbatim anchors\n\
-           agy-jev-compact status <path|conv-id>                     O(1) token usage & tool-bloat report\n\
-           agy-jev-compact stats [conv-id] [--json]                  Cumulative token savings report\n\
-           agy-jev-compact xray <path|conv-id> [--top N] [--format] [--retune] [--force] [--json]\n\
-                                                                     Rank heaviest tool calls & optionally audit/retune local weights\n\
-           agy-jev-compact xray --retune --all [--sessions N]        Harvest recent agy/claude/codex/pi sessions & retune 128B weights\n\
-           agy-jev-compact enable|disable [conv-id]                  Toggle hooks for a single conversation\n\
-           agy-jev-compact train [--force] [--reset]                 Distill logged Jev scores into local 128B weights (or reset)\n\
-           agy-jev-compact model status|pull|remove|bench [conv-id]  Manage & benchmark local Ettin-17M INT8 ONNX cross-encoder\n\
-           agy-jev-compact init [--api-key KEY] [--no-install]       Interactive setup & plugin install wizard\n\
-           agy-jev-compact doctor                                    Verify binary, shell, key discovery, and config\n"
+         EVERYDAY COMMANDS:\n\
+           setup [--api-key KEY]               Guided setup: save key / install plugin / verify\n\
+           mode [local|hybrid|jev]             Switch between 100% offline (Ettin-17M), hybrid, or Jev-only\n\
+           doctor                              Health check (binary, mode, local model, API key, config)\n\
+           xray <conv-id|path> [--retune]      Rank heaviest tool calls across agy/claude/codex/pi (add --retune --all)\n\
+           find <log|dir> \"<query>\" [--jev]    Search a spilled log OR directory (BM25 + Ettin-17M offline / Jev)\n\
+           compact <conv-id|path> [--local|--hybrid|--jev] [--anchors-out P]\n\
+                                               Score transcript & write verbatim anchors for in-place /compact\n\
+           on | off [conv-id]                  Enable or disable hooks for one conversation (aliases: enable/disable)\n\
+         \n\
+         ADVANCED & INTERNAL PLUMBING:\n\
+           stats [conv-id] | status <id|path>  Cumulative token savings & O(1) tail usage\n\
+           model status|pull|remove|bench [id] Manage & benchmark local Ettin-17M INT8 ONNX model\n\
+           train [--force] [--reset]           Distill logged Jev scores into 128B local weights\n\
+           query \"<q>\" [--dir P] [--no-jev]    Direct alias for multi-file `find <dir> \"<q>\"`\n\
+           hook | claude-hook | codex-hook     Lifecycle hook entrypoints (Antigravity, Claude Code, Codex)\n\
+           mcp                                 Stdio Code Mode MCP server (`jev_query`, `code_exec`)\n\
+           exec | distill | prune-context      Stream distiller & Pi live `context` pruner\n"
     );
 }

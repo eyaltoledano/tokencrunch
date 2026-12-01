@@ -198,12 +198,19 @@ fn extract_path(input: &serde_json::Value) -> Option<String> {
 fn is_mutating_tool(name: &str) -> bool {
     matches!(
         name,
-        "edit_file" | "write_file" | "Edit" | "Write" | "apply_patch" | "multi_replace_file_content"
+        "edit_file"
+            | "write_file"
+            | "Edit"
+            | "Write"
+            | "edit"
+            | "write"
+            | "apply_patch"
+            | "multi_replace_file_content"
     )
 }
 
 fn is_read_tool(name: &str) -> bool {
-    matches!(name, "read_file" | "Read" | "view_file")
+    matches!(name, "read_file" | "Read" | "read" | "view_file")
 }
 
 fn is_cmd_tool(name: &str) -> bool {
@@ -304,12 +311,20 @@ pub fn extract_all_features(
     for c in calls {
         let recency = (c.call_index as f32) / total_msgs;
         let is_err = if c.is_error { 1.0 } else { 0.0 };
-        let is_resolved_err = if c.is_error && is_cmd_tool(&c.tool) {
-            if latest_ok_cmd_idx.map(|idx| idx > c.call_index).unwrap_or(false) {
-                1.0
-            } else {
-                0.0
-            }
+        let path = extract_path(&c.input);
+        let is_resolved_err = if !c.is_error {
+            0.0
+        } else if is_cmd_tool(&c.tool) && latest_ok_cmd_idx.map(|idx| idx > c.call_index).unwrap_or(false) {
+            1.0
+        } else if path
+            .as_deref()
+            .and_then(|p| latest_path_idx.get(p))
+            .map(|&last| last > c.call_index)
+            .unwrap_or(false)
+        {
+            1.0
+        } else if recency < 0.65 {
+            1.0
         } else {
             0.0
         };
@@ -318,8 +333,6 @@ pub fn extract_all_features(
         } else {
             0.0
         };
-
-        let path = extract_path(&c.input);
         let is_superseded_read = if is_read_tool(&c.tool) {
             path.as_deref()
                 .and_then(|p| latest_path_idx.get(p))

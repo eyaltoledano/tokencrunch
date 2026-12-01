@@ -30,6 +30,8 @@ pub struct Config {
     pub auto_compact_inject: bool,
     pub enable_loop_guard: bool,
     pub loop_guard_max_failures: usize,
+    pub enable_repeat_read_guard: bool,
+    pub repeat_read_window_steps: usize,
     pub opt_in_only: bool,
     pub scorer_mode: String,
     pub extra_error_patterns: Vec<String>,
@@ -73,6 +75,8 @@ impl Default for Config {
             auto_compact_inject: false,
             enable_loop_guard: true,
             loop_guard_max_failures: 2,
+            enable_repeat_read_guard: true,
+            repeat_read_window_steps: 25,
             opt_in_only: false,
             scorer_mode: "hybrid".to_string(),
             extra_error_patterns: Vec::new(),
@@ -156,6 +160,12 @@ impl Config {
         }
         if let Some(v) = env_usize2("TOKENCRUNCH_LOOP_GUARD_MAX", "AGY_JEV_LOOP_GUARD_MAX") {
             cfg.loop_guard_max_failures = v.max(1);
+        }
+        if let Some(v) = env_bool2("TOKENCRUNCH_REPEAT_READ_GUARD", "AGY_JEV_REPEAT_READ_GUARD") {
+            cfg.enable_repeat_read_guard = v;
+        }
+        if let Some(v) = env_usize2("TOKENCRUNCH_REPEAT_READ_WINDOW", "AGY_JEV_REPEAT_READ_WINDOW") {
+            cfg.repeat_read_window_steps = v.max(1);
         }
         if let Some(v) = env_bool2("TOKENCRUNCH_OPT_IN_ONLY", "AGY_JEV_OPT_IN_ONLY") {
             cfg.opt_in_only = v;

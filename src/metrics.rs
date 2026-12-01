@@ -21,6 +21,17 @@ pub enum MetricEvent {
         kept_lines: usize,
         est_tokens_saved: usize,
     },
+    RepeatReadBlocked {
+        ts: u64,
+        est_tokens_saved: usize,
+    },
+    LivePrune {
+        ts: u64,
+        pruned_results: usize,
+        collapsed_edits: usize,
+        pruned_images: usize,
+        est_tokens_saved: usize,
+    },
     JevAnchor {
         ts: u64,
         calls: usize,
@@ -39,8 +50,15 @@ pub struct SessionMetrics {
     pub read_total_lines: usize,
     pub read_kept_lines: usize,
     pub read_tokens_saved: usize,
+    pub repeat_reads_blocked: usize,
+    pub repeat_read_tokens_saved: usize,
+    pub live_prune_passes: usize,
+    pub live_prune_tokens_saved: usize,
     pub anchor_passes: usize,
     pub total_tokens_saved: usize,
+    pub est_usd_sonnet: f64,
+    pub est_usd_opus: f64,
+    pub est_context_windows_saved: f64,
 }
 
 pub fn now_unix() -> u64 {
@@ -83,19 +101,36 @@ pub fn record(conversation_id: &str, event: &MetricEvent) {
 
 pub fn summarize(conversation_id: Option<&str>) -> SessionMetrics {
     let mut agg = SessionMetrics::default();
-    let files: Vec<PathBuf> = match conversation_id {
-        Some(cid) => vec![metrics_path(cid)],
+    let mut files: Vec<PathBuf> = Vec::new();
+    match conversation_id {
+        Some(cid) => files.push(metrics_path(cid)),
         None => {
+            // 1. Global / proxy / Pi metrics in plugin_data_dir/metrics
             let dir = plugin_data_dir().join("metrics");
-            fs::read_dir(dir)
-                .ok()
-                .into_iter()
-                .flatten()
-                .filter_map(|e| e.ok().map(|x| x.path()))
-                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
-                .collect()
+            if let Ok(rd) = fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                        files.push(p);
+                    }
+                }
+            }
+            // 2. Antigravity per-conversation brain/<id>/scratch/jev-metrics.jsonl
+            if let Some(home) = crate::config::home_dir() {
+                for app_dir in ["antigravity-cli", "antigravity", "antigravity-ide"] {
+                    let brain_root = home.join(".gemini").join(app_dir).join("brain");
+                    if let Ok(rd) = fs::read_dir(brain_root) {
+                        for ent in rd.flatten() {
+                            let mf = ent.path().join("scratch/jev-metrics.jsonl");
+                            if mf.is_file() {
+                                files.push(mf);
+                            }
+                        }
+                    }
+                }
+            }
         }
-    };
+    }
 
     for path in files {
         let Ok(raw) = fs::read_to_string(&path) else {
@@ -128,13 +163,32 @@ pub fn summarize(conversation_id: Option<&str>) -> SessionMetrics {
                     agg.read_kept_lines += kept_lines;
                     agg.read_tokens_saved += est_tokens_saved;
                 }
+                MetricEvent::RepeatReadBlocked {
+                    est_tokens_saved, ..
+                } => {
+                    agg.repeat_reads_blocked += 1;
+                    agg.repeat_read_tokens_saved += est_tokens_saved;
+                }
+                MetricEvent::LivePrune {
+                    est_tokens_saved, ..
+                } => {
+                    agg.live_prune_passes += 1;
+                    agg.live_prune_tokens_saved += est_tokens_saved;
+                }
                 MetricEvent::JevAnchor { .. } => {
                     agg.anchor_passes += 1;
                 }
             }
         }
     }
-    agg.total_tokens_saved = agg.cmd_tokens_saved + agg.read_tokens_saved;
+    agg.total_tokens_saved = agg.cmd_tokens_saved
+        + agg.read_tokens_saved
+        + agg.repeat_read_tokens_saved
+        + agg.live_prune_tokens_saved;
+    // Reference uncached input pricing: ~$3 / 1M tok (Sonnet/Gemini Pro), ~$15 / 1M tok (Opus)
+    agg.est_usd_sonnet = (agg.total_tokens_saved as f64) * 3.0 / 1_000_000.0;
+    agg.est_usd_opus = (agg.total_tokens_saved as f64) * 15.0 / 1_000_000.0;
+    agg.est_context_windows_saved = (agg.total_tokens_saved as f64) / 200_000.0;
     agg
 }
 

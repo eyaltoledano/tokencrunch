@@ -46,6 +46,18 @@ struct HookToolCall {
     args: Value,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ReadRecord {
+    path: String,
+    start_line: usize,
+    end_line: usize,
+    mtime_secs: u64,
+    file_len: u64,
+    step_idx: usize,
+    #[serde(default)]
+    warned_once: bool,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ConversationHookState {
     last_triggered_tokens: usize,
@@ -55,6 +67,8 @@ struct ConversationHookState {
     last_failed_cmd: String,
     #[serde(default)]
     consecutive_failures: usize,
+    #[serde(default)]
+    recent_reads: Vec<ReadRecord>,
 }
 
 /// Entrypoint for `tokencrunch hook`. Always fails open and outputs valid JSON on stdout.
@@ -371,7 +385,9 @@ fn handle_pre_tool_use(payload: &HookInput, config: &Config) -> Value {
 
     match tc.name.as_str() {
         "run_command" => handle_pre_run_command(payload, tc, config),
-        "read_file" if config.enable_read_narrow => handle_pre_read_file(payload, tc, config),
+        "read_file" if config.enable_read_narrow || config.enable_repeat_read_guard => {
+            handle_pre_read_file(payload, tc, config)
+        }
         _ => json!({ "decision": "allow" }),
     }
 }
@@ -397,7 +413,9 @@ fn normalize_command_for_loop(cmd: &str) -> String {
 }
 
 fn handle_post_tool_use(payload: &HookInput, config: &Config) -> Value {
-    if !config.enable_loop_guard || payload.conversation_id.is_empty() {
+    if (!config.enable_loop_guard && !config.enable_repeat_read_guard)
+        || payload.conversation_id.is_empty()
+    {
         return json!({});
     }
     let Some(ref tc) = payload.tool_call else {
@@ -408,9 +426,26 @@ fn handle_post_tool_use(payload: &HookInput, config: &Config) -> Value {
 
     match tc.name.as_str() {
         "edit_file" | "write_file" => {
+            let mut dirty = false;
             if state.consecutive_failures > 0 || !state.last_failed_cmd.is_empty() {
                 state.last_failed_cmd.clear();
                 state.consecutive_failures = 0;
+                dirty = true;
+            }
+            if let Some(p) = tc
+                .args
+                .get("Path")
+                .or_else(|| tc.args.get("path"))
+                .or_else(|| tc.args.get("file_path"))
+                .and_then(|v| v.as_str())
+            {
+                let before = state.recent_reads.len();
+                state.recent_reads.retain(|r| r.path != p);
+                if state.recent_reads.len() != before {
+                    dirty = true;
+                }
+            }
+            if dirty {
                 save_state(&state_file, &state);
             }
         }
@@ -643,16 +678,116 @@ fn shell_quote(s: &str) -> String {
 fn handle_pre_read_file(payload: &HookInput, tc: &HookToolCall, config: &Config) -> Value {
     let allow = || json!({ "decision": "allow" });
 
-    // Only act on un-ranged full-file reads
-    if tc.args.get("StartLine").is_some()
+    let Some(path_str) = tc.args.get("Path").and_then(|v| v.as_str()) else {
+        return allow();
+    };
+    let req_start = tc
+        .args
+        .get("StartLine")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(0);
+    let req_end = tc
+        .args
+        .get("EndLine")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(usize::MAX);
+
+    // Unchanged Repeat-Read Guard (deadlock-proof: blocks once, lets immediate retry through)
+    if config.enable_repeat_read_guard && !payload.conversation_id.is_empty() {
+        let user_lower = payload.last_user_input.to_ascii_lowercase();
+        let explicit_reread = user_lower.contains("re-read")
+            || user_lower.contains("reread")
+            || user_lower.contains("read again")
+            || user_lower.contains("fresh read");
+        if !explicit_reread {
+            if let Ok(meta) = fs::metadata(path_str) {
+                if meta.is_file() && meta.len() >= 3_072 {
+                    let mtime_secs = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let file_len = meta.len();
+                    let state_file = state_path(&payload.conversation_id);
+                    let mut state = load_state(&state_file);
+
+                    let mut matched_idx: Option<usize> = None;
+                    for (idx, r) in state.recent_reads.iter().enumerate() {
+                        if r.path == path_str
+                            && r.mtime_secs == mtime_secs
+                            && r.file_len == file_len
+                            && payload.step_idx.saturating_sub(r.step_idx)
+                                <= config.repeat_read_window_steps
+                            && r.start_line <= req_start
+                            && r.end_line >= req_end
+                        {
+                            matched_idx = Some(idx);
+                            break;
+                        }
+                    }
+
+                    if let Some(mi) = matched_idx {
+                        if !state.recent_reads[mi].warned_once {
+                            let prev_step = state.recent_reads[mi].step_idx;
+                            state.recent_reads[mi].warned_once = true;
+                            save_state(&state_file, &state);
+                            let est_tok = ((file_len as usize) / 4).min(12_000);
+                            record(
+                                &payload.conversation_id,
+                                &MetricEvent::RepeatReadBlocked {
+                                    ts: now_unix(),
+                                    est_tokens_saved: est_tok,
+                                },
+                            );
+                            let range_str = if req_start == 0 && req_end == usize::MAX {
+                                "full file".to_string()
+                            } else {
+                                format!("L{req_start}-L{req_end}")
+                            };
+                            return json!({
+                                "decision": "deny",
+                                "reason": format!(
+                                    "tokencrunch repeat-read guard: `{path_str}` ({range_str}) was already read at step {prev_step} and is unchanged on disk (mtime/size identical). Reuse those lines from context, or call read_file once more if you genuinely need a fresh copy."
+                                )
+                            });
+                        } else {
+                            // Immediate retry allowed -> reset warned_once and update step
+                            state.recent_reads[mi].warned_once = false;
+                            state.recent_reads[mi].step_idx = payload.step_idx;
+                            save_state(&state_file, &state);
+                        }
+                    } else {
+                        state.recent_reads.push(ReadRecord {
+                            path: path_str.to_string(),
+                            start_line: req_start,
+                            end_line: req_end,
+                            mtime_secs,
+                            file_len,
+                            step_idx: payload.step_idx,
+                            warned_once: false,
+                        });
+                        if state.recent_reads.len() > 48 {
+                            let drop_n = state.recent_reads.len() - 48;
+                            state.recent_reads.drain(0..drop_n);
+                        }
+                        save_state(&state_file, &state);
+                    }
+                }
+            }
+        }
+    }
+
+    // Move 2 narrowing only acts on un-ranged full-file reads
+    if !config.enable_read_narrow
+        || tc.args.get("StartLine").is_some()
         || tc.args.get("EndLine").is_some()
         || tc.args.get("ByteOffset").is_some()
     {
         return allow();
     }
-    let Some(path_str) = tc.args.get("Path").and_then(|v| v.as_str()) else {
-        return allow();
-    };
     let task = if payload.last_user_input.trim().len() < 60 && !payload.transcript_path.is_empty() {
         let recent = read_recent_user_prompts(Path::new(&payload.transcript_path), 3);
         if recent.is_empty() {
@@ -967,7 +1102,66 @@ mod tests {
         handle_post_tool_use(&edit_ev, &cfg);
         let pre_after_edit = handle_pre_tool_use(&make_run(""), &cfg);
         assert_eq!(pre_after_edit["decision"], "allow");
+        let _ = fs::remove_file(&sf);
+    }
+
+    #[test]
+    fn repeat_read_guard_blocks_once_allows_retry_and_resets_on_edit() {
+        let cid = format!("test-repeat-read-{}", std::process::id());
+        let sf = state_path(&cid);
+        let _ = fs::remove_file(&sf);
+        let tmp_file = std::env::temp_dir().join(format!("tc_rr_{}.rs", std::process::id()));
+        fs::write(&tmp_file, "fn line() {}\n".repeat(400)).unwrap();
+
+        let cfg = Config {
+            enable_read_narrow: false,
+            enable_repeat_read_guard: true,
+            repeat_read_window_steps: 25,
+            ..Default::default()
+        };
+        let make_read = |step: usize| HookInput {
+            hook_event_name: "PreToolUse".into(),
+            conversation_id: cid.clone(),
+            transcript_path: String::new(),
+            artifact_directory_path: String::new(),
+            last_user_input: "inspect code".into(),
+            cwd: String::new(),
+            step_idx: step,
+            error: String::new(),
+            tool_call: Some(HookToolCall {
+                name: "read_file".into(),
+                args: json!({"Path": tmp_file.display().to_string(), "StartLine": 1, "EndLine": 100}),
+            }),
+        };
+
+        // 1st read allowed & recorded
+        assert_eq!(handle_pre_tool_use(&make_read(10), &cfg)["decision"], "allow");
+        // 2nd unchanged read denied once
+        let second = handle_pre_tool_use(&make_read(14), &cfg);
+        assert_eq!(second["decision"], "deny");
+        assert!(second["reason"].as_str().unwrap().contains("repeat-read guard"));
+        // 3rd immediate retry allowed (deadlock-proof)
+        assert_eq!(handle_pre_tool_use(&make_read(15), &cfg)["decision"], "allow");
+
+        // Edit invalidates cache -> next read allowed without denying
+        let edit = HookInput {
+            hook_event_name: "PostToolUse".into(),
+            conversation_id: cid.clone(),
+            transcript_path: String::new(),
+            artifact_directory_path: String::new(),
+            last_user_input: String::new(),
+            cwd: String::new(),
+            step_idx: 16,
+            error: String::new(),
+            tool_call: Some(HookToolCall {
+                name: "edit_file".into(),
+                args: json!({"Path": tmp_file.display().to_string()}),
+            }),
+        };
+        handle_post_tool_use(&edit, &cfg);
+        assert_eq!(handle_pre_tool_use(&make_read(17), &cfg)["decision"], "allow");
 
         let _ = fs::remove_file(&sf);
+        let _ = fs::remove_file(&tmp_file);
     }
 }

@@ -3,10 +3,12 @@ mod compact;
 mod config;
 mod distill;
 mod hooks;
+mod install;
 mod jev;
 mod mcp;
 mod metrics;
 mod narrow;
+mod proxy;
 mod rerank;
 mod scorer;
 mod transcript;
@@ -62,6 +64,21 @@ fn main() -> ExitCode {
         "enable" | "on" => run_toggle(&args[1..], true),
         "disable" | "off" => run_toggle(&args[1..], false),
         "mode" => run_mode(&args[1..]),
+        "install" => match install::run_install(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("install: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "uninstall" => match install::run_uninstall(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("uninstall: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "proxy" => run_proxy(&args[1..]),
         "train" => run_train(&args[1..]),
         "model" => run_model(&args[1..]),
         "init" | "setup" => run_init(&args[1..]),
@@ -550,8 +567,23 @@ fn run_stats(args: &[String]) -> ExitCode {
         "  Move 2 (read narrow): {} read(s) · {} -> {} lines (~{} tok saved)",
         m.read_narrows, m.read_total_lines, m.read_kept_lines, m.read_tokens_saved
     );
-    println!("  Move 3 (Jev anchors): {} pass(es)", m.anchor_passes);
-    println!("  Total prevented bloat: ~{} tokens saved", m.total_tokens_saved);
+    if m.repeat_reads_blocked > 0 {
+        println!(
+            "  Repeat-read guard:    {} unchanged re-read(s) blocked (~{} tok saved)",
+            m.repeat_reads_blocked, m.repeat_read_tokens_saved
+        );
+    }
+    if m.live_prune_passes > 0 {
+        println!(
+            "  Live pruning (Pi/Proxy): {} pass(es) (~{} tok saved)",
+            m.live_prune_passes, m.live_prune_tokens_saved
+        );
+    }
+    println!("  Move 3 (anchors):     {} pass(es)", m.anchor_passes);
+    println!(
+        "  Total prevented bloat: ~{} tokens saved (~{:.2} full 200k windows · ~${:.2} Sonnet/Pro · ~${:.2} Opus)",
+        m.total_tokens_saved, m.est_context_windows_saved, m.est_usd_sonnet, m.est_usd_opus
+    );
     ExitCode::SUCCESS
 }
 
@@ -1200,6 +1232,19 @@ fn run_prune_context(args: &[String]) -> ExitCode {
         min_result_chars,
     ) {
         Ok(rep) => {
+            if rep.pruned {
+                let saved_tok = rep.chars_before.saturating_sub(rep.chars_after) / 4;
+                metrics::record(
+                    "pi",
+                    &metrics::MetricEvent::LivePrune {
+                        ts: metrics::now_unix(),
+                        pruned_results: rep.pruned_results,
+                        collapsed_edits: rep.collapsed_edits,
+                        pruned_images: rep.pruned_images,
+                        est_tokens_saved: saved_tok,
+                    },
+                );
+            }
             let out = serde_json::json!({
                 "pruned": rep.pruned,
                 "pruned_results": rep.pruned_results,
@@ -1215,6 +1260,62 @@ fn run_prune_context(args: &[String]) -> ExitCode {
         }
         Err(e) => {
             eprintln!("prune-context: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_proxy(args: &[String]) -> ExitCode {
+    let mut cfg = proxy::ProxyConfig::default();
+    let mut port: u16 = 4789;
+    let mut host = "127.0.0.1".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" | "-p" if i + 1 < args.len() => {
+                if let Ok(p) = args[i + 1].parse::<u16>() {
+                    port = p;
+                }
+                i += 2;
+            }
+            "--host" if i + 1 < args.len() => {
+                host = args[i + 1].clone();
+                i += 2;
+            }
+            "--upstream" if i + 1 < args.len() => {
+                cfg.upstream_override = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--prune-at" if i + 1 < args.len() => {
+                if let Ok(n) = args[i + 1].parse::<usize>() {
+                    cfg.prune_at_tokens = n.max(10_000);
+                }
+                i += 2;
+            }
+            "--prune-step" if i + 1 < args.len() => {
+                if let Ok(n) = args[i + 1].parse::<usize>() {
+                    cfg.prune_step_tokens = n.max(5_000);
+                }
+                i += 2;
+            }
+            "--keep-recent" if i + 1 < args.len() => {
+                if let Ok(n) = args[i + 1].parse::<usize>() {
+                    cfg.keep_recent_messages = n.max(2);
+                }
+                i += 2;
+            }
+            "--scorer" if i + 1 < args.len() => {
+                cfg.scorer_mode = ScorerMode::parse_str(&args[i + 1]);
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    cfg.bind_addr = format!("{host}:{port}");
+    match proxy::run_proxy_server(cfg) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("proxy: {e}");
             ExitCode::from(1)
         }
     }
@@ -1355,13 +1456,17 @@ fn print_help() {
         "tokencrunch {VERSION} — Fast Rust context optimizer & offline/Jev compactor\n\
          \n\
          EVERYDAY COMMANDS:\n\
-           setup [--api-key KEY]               Guided setup: save key / install plugin / verify\n\
+           install [all|agy|claude|codex|pi|omp|skills]\n\
+                                               Auto-wire hooks, MCP, Pi/OMP extension, & agent skill (reversible via `uninstall`)\n\
            mode [local|hybrid|jev]             Switch between 100% offline (Ettin-17M), hybrid, or Jev-only\n\
+           setup [--api-key KEY]               Save TYPESAFE_API_KEY (0600) & run doctor\n\
            doctor                              Health check (binary, mode, local model, API key, config)\n\
+           stats [conv-id] [--json]            Cumulative tokens, 200k windows, & estimated $ saved across all sessions\n\
            xray <conv-id|path> [--retune]      Rank heaviest tool calls across agy/claude/codex/pi (add --retune --all)\n\
            find <log|dir> \"<query>\" [--jev]    Search a spilled log OR directory (BM25 + Ettin-17M offline / Jev)\n\
            compact <conv-id|path> [--local|--hybrid|--jev] [--anchors-out P]\n\
                                                Score transcript & write verbatim anchors for in-place /compact\n\
+           proxy [--port 4789] [--upstream U]  Cache-aware local HTTP proxy for live Anthropic/OpenAI pruning\n\
            on | off [conv-id]                  Enable or disable hooks for one conversation (aliases: enable/disable)\n\
          \n\
          ADVANCED & INTERNAL PLUMBING:\n\

@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "tokencrunch",
   "displayName": "TokenCrunch",
-  "version": "0.8.0",
+  "version": "1.0.0",
   "description": "Ultra-fast Rust context bloat reducer, Code Mode MCP, and Jev verbatim anchor compactor that keeps long coding sessions sharp without ending your thread.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

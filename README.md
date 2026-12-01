@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="64" height="64" alt="tokencrunch" />
   <h1>tokencrunch</h1>
   <p><strong>Stop tool bloat before it hits your context window. Stretch your AI coding subscription 2–5× further — 100% offline or with Jev — without ever ending your session.</strong></p>
-  <p>Works with <strong>Antigravity (<code>agy</code>)</strong>, <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Pi / Oh-My-Pi</strong>, and any MCP/skill-capable agent.</p>
+  <p>One binary for <strong>Antigravity (<code>agy</code>)</strong>, <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Pi / Oh-My-Pi</strong>, <strong>Orca</strong>, <strong>Grokbot</strong>, and any Anthropic/OpenAI client via <code>tokencrunch proxy</code>.</p>
 </div>
 
 ---
@@ -11,11 +11,11 @@
 
 Most tools wait until your context window is full and then summarize everything away. **`tokencrunch` prevents ~85–90% of token burn *before* compaction ever triggers:**
 
-1. **Command outputs never flood your prompt** — A 387 KB `cargo test` or build log is spilled verbatim to disk and distilled down to **1.9 KB** (**99.5% cut**, 14 ms, deterministic Rust — zero model calls).
-2. **Large file reads narrow automatically** — Un-ranged reads on big files shrink from **1,000 → 70 lines** (**93% cut**, 2.3 ms offline) while leaving whole-file reviews untouched.
-3. **Multi-file research takes 1 turn instead of 10** — Lazy-loaded Code Mode MCP (`crunch_query`, `code_exec`) runs BM25 + local Ettin-17M/Jev search in **245 ms** (**2.3–3.3× fewer agent turns**).
+1. **Command outputs never flood your prompt** — A 387 KB `cargo test`, build, `git fetch`, or Blender log (including `BypassSandbox: true`) is spilled verbatim to disk and distilled down to **1.9 KB** (**99.5% cut**, 14 ms, deterministic Rust — zero model calls).
+2. **Large & repeated file reads stay lean** — Un-ranged reads shrink from **1,000 → 70 lines** (**93% cut**, 2.3 ms offline), and the **Repeat-Read Guard** catches unchanged duplicate reads before they pile up.
+3. **Multi-file research takes 1 turn instead of 10** — `tokencrunch find <dir> "<query>"` and Code Mode MCP (`crunch_query`, `code_exec`) run BM25 + local Ettin-17M/Jev search in **245 ms**.
 4. **Spin loops get stopped cold** — A 3rd identical failing command with zero file edits in between is blocked automatically, saving 30–50k wasted tokens.
-5. **Compaction is just the safety net** — If a long thread still reaches 200k tokens (or live mid-session in Pi), our built-in **Ettin-17M INT8 ONNX** cross-encoder cuts **88% of bloat 100% offline** (**96.0% agreement with Jev, 0 false drops, `$0`**) — or **91–96%** with TypeSafe Jev.
+5. **Live history pruning & 200k safety net** — Pi/Oh-My-Pi (`context` hook) and Claude/Codex (`tokencrunch proxy`) prune superseded reads, collapse old `edit` payloads, age out old PNGs, and drop irrelevant older outputs **100% offline** (**96.0% agreement with Jev, 0 false drops, `$0`**).
 
 ---
 
@@ -24,73 +24,77 @@ Most tools wait until your context window is full and then summarize everything 
 | Layer | What it does | Measured result | Deep dive |
 | --- | --- | --- | --- |
 | **Streaming Command Distiller** | Spills `run_command`/`Bash` logs `>= 4 KB` verbatim (incl. `BypassSandbox: true`); strips git/Blender `\r` progress spam & passing GTest/CTest noise while keeping failures + metrics (`PSNR`/`ms`). | **387.5 KB → 1.9 KB** (**99.5% saved**, ~98.7k tok) in **14.2 ms** | [docs/command-distiller.md](docs/command-distiller.md) |
-| **Zero-Alloc BM25 + Local/Jev Finder** | `find <log\|dir> "<query>"` searches spilled logs or whole folders in milliseconds. | **10.6 ms** on **5.1 MB / 100k-line** log | [docs/command-distiller.md](docs/command-distiller.md) |
-| **Proactive `read_file` Narrower** | `<1 ms` offline exact-symbol fast path → Ettin-17M ONNX or Jev semantic block narrowing. | **2.32 ms** offline (`1–1000 → 505–575`, **93% saved**) | [docs/read-narrowing.md](docs/read-narrowing.md) |
-| **Code Mode MCP (`crunch_query`, `code_exec`)** | `0` startup tokens; replaces 10 sequential file reads with 1 batched query or local script. | **245 ms offline** (`ettin=0.84`) / **120 ms Jev** across 14 Rust files | [docs/code-mode-mcp.md](docs/code-mode-mcp.md) |
+| **Zero-Alloc BM25 + Local/Jev Finder** | `find <log\|dir> "<query>"` searches spilled logs or whole folders in milliseconds. | **10.6 ms** on **5.1 MB / 100k-line** log; **245 ms** across 14 Rust files offline | [docs/command-distiller.md](docs/command-distiller.md) |
+| **Read Narrower + Repeat-Read Guard** | `<1 ms` offline exact-symbol fast path → Ettin-17M/Jev semantic narrowing; deadlock-proof guard stops unchanged duplicate re-reads. | **2.32 ms** offline (`1–1000 → 505–575`, **93% saved**) | [docs/read-narrowing.md](docs/read-narrowing.md) |
 | **Offline Ettin-17M ONNX + Hybrid Jev** | In-process `cross-encoder/ettin-reranker-17m-v1` (INT8, Apache-2.0, ~21 MB cached, zero server) + structural guards. | **96.0% agreement with Jev (`0` false drops)**; **88% offline cut** (`$0`) vs **91%** Jev; **3.68 ms** hook startup | [docs/local-scorer-and-retune.md](docs/local-scorer-and-retune.md) |
-| **Live Context Pruning (Pi / Oh-My-Pi)** | Prunes stale/superseded reads, collapses old succeeded `edit`/`write` payloads, and ages out older PNGs (keeps latest 3 live) with valid `toolCallId` pairing. | **960 KB → 619 KB** (**35.5% cut**, 201 results pruned) in **1.48 s** offline | [docs/harnesses.md](docs/harnesses.md) |
-| **200k Verbatim Anchors & Loop Guard** | O(1) tail monitor writes `jev-anchors.md` for in-place `/compact`; blocks 3rd identical failing command. | **~2.4 ms** per turn; never ends your session | [docs/verbatim-anchors.md](docs/verbatim-anchors.md) |
+| **Live Context Pruning (Pi/OMP & `proxy`)** | Prunes superseded reads, collapses old succeeded `edit`/`write` args, ages out older PNGs (keeps latest 3), preserves `toolCallId` pairing & prompt-cache epochs. | **960 KB → 618 KB** (**35.6% cut**, 201 results pruned) in **1.50 s** offline | [docs/proxy.md](docs/proxy.md) |
+| **200k Verbatim Anchors & Loop Guard** | O(1) tail monitor writes `jev-anchors.md` (salvaging earlier `PSNR`/benchmark metrics, filtering image stubs); blocks 3rd identical failing command. | **~2.4 ms** per turn; never ends your session | [docs/verbatim-anchors.md](docs/verbatim-anchors.md) |
 
 ---
 
 ## Quickstart (TL;DR)
 
-### 1. Install
+### 1. Install the binary
 ```bash
-# Antigravity (agy) — installs plugin + verified release binary automatically
+# Antigravity (agy) plugin (auto-fetches verified release binary)
 agy plugin install https://github.com/eyaltoledano/tokencrunch
 
-# Or build on PATH for ALL harnesses (Antigravity, Claude Code, Codex, Pi, Oh-My-Pi, MCP)
-git clone https://github.com/eyaltoledano/tokencrunch
-cd tokencrunch && cargo install --path .
+# Or install on PATH for ALL harnesses (from source / crates.io / Homebrew / npm)
+git clone https://github.com/eyaltoledano/tokencrunch && cd tokencrunch && cargo install --path .
+# Packaging templates included for Homebrew (`packaging/homebrew/tokencrunch.rb`) & npm (`packaging/npm/`)
 ```
 *(Need a tiny ~2.5 MB binary without ONNX Runtime? Add `--no-default-features`.)*
 
-### 2. Pick Your Mode (1 command)
-
-**100% Local / Offline (`$0`, no API key, uses Ettin-17M INT8 ONNX — recommended default):**
+### 2. Pick mode & auto-wire every harness (2 commands)
 ```bash
-tokencrunch mode local        # sets scorerMode="local" & caches ~21 MB Ettin-17M automatically
+tokencrunch mode local        # 100% offline ($0) — auto-downloads 21 MB Ettin-17M ONNX
+tokencrunch install           # auto-detects & wires agy, Claude Code, Codex, Pi, Oh-My-Pi & ~/.agents/skills/tokencrunch
 ```
+*(Want TypeSafe Jev hybrid or Jev-only? Run `tokencrunch setup`, then `tokencrunch mode hybrid` or `tokencrunch mode jev`. Want self-hosted **Laya 421M / IVE-4B / Qwen3-Reranker**? Set `"baseUrl"` in `~/.gemini/config/tokencrunch.json`.)*
 
-**Hybrid (Ettin-17M offline + TypeSafe Jev for edge cases) or Jev-only:**
+### 3. Optional: Cache-Aware Live Proxy (for Claude Code, Codex & any Anthropic/OpenAI client)
 ```bash
-tokencrunch setup             # saves TYPESAFE_API_KEY (0600) & runs doctor
-tokencrunch mode hybrid       # or: tokencrunch mode jev
+tokencrunch proxy --port 4789
+# Then launch your client pointed at loopback:
+ANTHROPIC_BASE_URL=http://127.0.0.1:4789 claude
+OPENAI_BASE_URL=http://127.0.0.1:4789/v1 codex
 ```
-*(Want a self-hosted open Jev-style server like **Laya 421M**, **IVE-4B / Ivonnet-0.8B**, or **Qwen3-Reranker**? Point `"baseUrl"` in `~/.gemini/config/tokencrunch.json` to your local endpoint — see [docs/local-scorer-and-retune.md](docs/local-scorer-and-retune.md).)*
-
-### 3. Connect Other Harnesses (Optional)
-
-| Harness | How to use |
-| --- | --- |
-| **Claude Code** | `claude --plugin-dir /path/to/tokencrunch` and `claude mcp add tokencrunch -- tokencrunch mcp` |
-| **Codex** | `codex mcp add tokencrunch -- tokencrunch mcp` and `cp codex/hooks.json ~/.codex/hooks.json` |
-| **Pi (`pi.dev`)** | `cp pi-extension/tokencrunch.ts ~/.pi/agent/extensions/` then run `/reload` *(gets distill, loop guard, live `context` pruning & `crunch_query`)* |
-| **Oh-My-Pi (`omp`)** | `cp pi-extension/tokencrunch.ts ~/.omp/agent/extensions/` then run `/reload` *(same zero-import extension — full distill, loop guard, live `context` pruning & `crunch_query`)* |
-| **Orca** | Install for your worker harness above (workers in Git worktrees inherit hooks automatically) + register stdio MCP `tokencrunch mcp` in Orca for coordinator queries |
-| **Grokbot** | Register stdio MCP `tokencrunch mcp` and copy [`.agents/skills/tokencrunch`](.agents/skills/tokencrunch/SKILL.md) into `.agents/skills/` (or `~/.agents/skills/`) |
 
 ### 4. Verify & Smoke-Test
 ```bash
-tokencrunch doctor                                  # confirm v0.7.0, local_onnx: installed, session_active: true
+tokencrunch doctor                                  # confirm v1.0.0, local_onnx: installed, session_active: true
 tokencrunch find src "sandbox" --local --top 2      # test offline BM25 + Ettin-17M search
-tokencrunch stats                                   # check cumulative tokens saved after a session
+tokencrunch stats                                   # cumulative tokens, 200k windows, & estimated $ saved
 ```
-> **Handing this repo to an AI agent?** Tell it: *"Install `tokencrunch` from this repo (`cargo install --path .` or `agy plugin install`), run `tokencrunch mode local`, wire up the matching harness row above + `.agents/skills/tokencrunch`, and verify with `tokencrunch doctor`."* Instant off-switch if ever needed: `TOKENCRUNCH_DISABLED=1` or `tokencrunch off <conv-id>`.
+> **Handing this repo to an AI agent?** Tell it: *"Install `tokencrunch` (`cargo install --path .` or `agy plugin install`), run `tokencrunch mode local && tokencrunch install && tokencrunch doctor`."* Instant off-switch: `TOKENCRUNCH_DISABLED=1` or `tokencrunch off <conv-id>`. Clean removal: `tokencrunch uninstall`.
 
 ---
 
-## Everyday CLI (7 Clean Verbs)
+## Harness Support
+
+| Harness | Auto-wired by `tokencrunch install` | What it gets |
+| --- | --- | --- |
+| **Antigravity (`agy`)** | `tokencrunch install agy` | Move 1 distill (incl. `BypassSandbox`), Move 2 narrow, Repeat-Read Guard, Loop Guard, 200k anchors, MCP |
+| **Claude Code** | `tokencrunch install claude` | Hooks + MCP; add `tokencrunch proxy` for live history/PNG pruning |
+| **OpenAI Codex** | `tokencrunch install codex` | Hooks + MCP; add `tokencrunch proxy` for live history/PNG pruning |
+| **Pi (`pi.dev`) & Oh-My-Pi (`omp`)** | `tokencrunch install pi` / `omp` | Distill, Loop Guard, live `context` pruning (reads/edits/PNGs), status badge, `crunch_query` |
+| **Orca & Grokbot** | `tokencrunch install skills` + `tokencrunch mcp` | Global `~/.agents/skills/tokencrunch/SKILL.md` + stdio MCP; Orca workers inherit child harness hooks |
+
+---
+
+## Everyday CLI
 
 | Command | What it does |
 | --- | --- |
-| `tokencrunch setup` | Guided setup (API key, plugin install, `doctor`) |
-| `tokencrunch mode [local\|hybrid\|jev]` | Show or switch scoring mode (`local` auto-pulls Ettin-17M) |
-| `tokencrunch doctor` | Verify binary, mode, local ONNX model, key, and hooks |
+| `tokencrunch install [all\|agy\|claude\|codex\|pi\|omp\|skills]` | Auto-wire hooks, MCP, Pi/OMP extension, & agent skill (`uninstall` cleanly reverses) |
+| `tokencrunch mode [local\|hybrid\|jev]` | Switch between 100% offline (`Ettin-17M`), hybrid, or Jev-only |
+| `tokencrunch setup [--api-key KEY]` | Save `TYPESAFE_API_KEY` (`0600`) & verify with `doctor` |
+| `tokencrunch doctor` | Health check (binary, mode, local ONNX model, key, and hooks) |
+| `tokencrunch stats [conv-id] [--json]` | Cumulative tokens, full 200k context windows, & estimated `$` saved across all sessions |
 | `tokencrunch xray <conv-id\|path> [--retune]` | Rank heaviest tool calls across `agy`/Claude/Codex/Pi; `--retune --all` audits Local vs. Jev |
 | `tokencrunch find <log\|dir> "<query>" [--jev]` | Unified search: spilled log OR codebase folder (BM25 + Ettin-17M offline / Jev) |
 | `tokencrunch compact <conv-id\|path> [--local\|--hybrid\|--jev] [--anchors-out P]` | Build `jev-anchors.md` verbatim anchors for in-place `/compact` |
+| `tokencrunch proxy [--port 4789] [--upstream URL]` | Cache-aware local HTTP loopback proxy for live Anthropic/OpenAI pruning |
 | `tokencrunch on \| off [conv-id]` | Enable/disable hooks for one session (`TOKENCRUNCH_DISABLED=1` kill switch) |
 
 <details>
@@ -98,7 +102,6 @@ tokencrunch stats                                   # check cumulative tokens sa
 
 | Command | Purpose |
 | --- | --- |
-| `stats [conv-id] [--json]` | Cumulative tokens saved across all moves |
 | `status <conv-id\|path>` | O(1) tail-byte token count & tool-bloat % |
 | `model status\|pull\|remove\|bench [conv-id]` | Manage cached Ettin-17M ONNX model & benchmark vs. Jev |
 | `train [--force] [--reset]` | Retrain or reset 128B structural weights (guarded by class balance + held-out Brier) |
@@ -122,6 +125,8 @@ Optional config (`~/.gemini/config/tokencrunch.json` or per-repo `.tokencrunch.j
   "distillBypassSandbox": true,
   "cmdDistillMinBytes": 4096,
   "readNarrowMinLines": 300,
+  "enableRepeatReadGuard": true,
+  "repeatReadWindowSteps": 25,
   "enableLoopGuard": true,
   "loopGuardMaxFailures": 2,
   "errorPatterns": ["CUSTOM_FATAL"],
@@ -137,9 +142,10 @@ Optional config (`~/.gemini/config/tokencrunch.json` or per-repo `.tokencrunch.j
 
 - [docs/README.md](docs/README.md) — Architecture overview
 - [docs/command-distiller.md](docs/command-distiller.md) — Streaming distiller, spill logs, & BM25/Ettin-17M `find`
-- [docs/read-narrowing.md](docs/read-narrowing.md) — Offline symbol fast path & semantic line narrowing
+- [docs/read-narrowing.md](docs/read-narrowing.md) — Offline symbol fast path, Repeat-Read Guard, & semantic narrowing
 - [docs/code-mode-mcp.md](docs/code-mode-mcp.md) — Lazy-loaded `crunch_query` & `code_exec` MCP server
 - [docs/local-scorer-and-retune.md](docs/local-scorer-and-retune.md) — Ettin-17M ONNX, 128B scorer, self-hosted open models (Laya / IVE / Qwen3), & `xray --retune`
+- [docs/proxy.md](docs/proxy.md) — Cache-aware local HTTP loopback proxy (`tokencrunch proxy`)
 - [docs/verbatim-anchors.md](docs/verbatim-anchors.md) — 200k monitor, `jev-anchors.md`, & retry-loop breaker
 - [docs/harnesses.md](docs/harnesses.md) — Antigravity, Claude Code, Codex, Pi, Oh-My-Pi, Orca & Grokbot
 

@@ -26,4 +26,5 @@ flowchart LR
 | [Code Mode MCP](code-mode-mcp.md) | Lazy-loaded `crunch_query` and `code_exec` tools, auto-distilled script output, sandbox behavior |
 | [128B Local Scorer & `xray --retune`](local-scorer-and-retune.md) | 16 engineered features, `local`/`hybrid`/`jev` modes, multi-session harvesting, asymmetric false-drop training |
 | [200k Verbatim Anchors & Loop Guard](verbatim-anchors.md) | O(1) tail-byte usage monitor, `jev-anchors.md`, in-place `/compact`, retry-loop breaker |
-| [Multi-Harness Setup & Agent Skill](harnesses.md) | Antigravity, Claude Code, Codex, Pi setup, fail-open launcher, and `.agents/skills/tokencrunch` |
+| [Cache-Aware HTTP Proxy](proxy.md) | `tokencrunch proxy` loopback server for live Anthropic/OpenAI pruning |
+| [Multi-Harness Setup & Agent Skill](harnesses.md) | `tokencrunch install`, Antigravity, Claude Code, Codex, Pi, Oh-My-Pi, Orca & Grokbot |

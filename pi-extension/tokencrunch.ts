@@ -43,6 +43,20 @@ export default function (pi: any) {
   let lastFailedCmd = "";
   let consecutiveFailures = 0;
   let spillSeq = 0;
+  let sessionTokensSaved = 0;
+
+  function updateBadge(ctx: any) {
+    if (sessionTokensSaved <= 0) return;
+    const label =
+      sessionTokensSaved >= 1000
+        ? `tc: -${(sessionTokensSaved / 1000).toFixed(1)}k tok`
+        : `tc: -${sessionTokensSaved} tok`;
+    try {
+      ctx?.ui?.setStatus?.("tokencrunch", label);
+    } catch {
+      // Optional UI hook
+    }
+  }
 
   // 1. Retry-loop breaker on identical failing bash calls without edits
   pi.on("tool_call", async (event: any) => {
@@ -71,7 +85,7 @@ export default function (pi: any) {
   });
 
   // 2. In-place tool_result distillation for bulky bash outputs
-  pi.on("tool_result", async (event: any) => {
+  pi.on("tool_result", async (event: any, ctx: any) => {
     if (!isEnabled()) return;
     const name = String(event.toolName ?? "");
     if (name !== "bash" && name !== "Bash") return;
@@ -107,6 +121,8 @@ export default function (pi: any) {
         { input: text, encoding: "utf8", timeout: 5000, maxBuffer: 8 * 1024 * 1024 },
       );
       if (res.status === 0 && res.stdout && res.stdout.length < text.length) {
+        sessionTokensSaved += Math.round((text.length - res.stdout.length) / 4);
+        updateBadge(ctx);
         return { content: [{ type: "text", text: res.stdout }] };
       }
     } catch {
@@ -115,7 +131,7 @@ export default function (pi: any) {
   });
 
   // 3. Live context pruning before LLM calls once active context grows large
-  pi.on("context", async (event: any) => {
+  pi.on("context", async (event: any, ctx: any) => {
     if (!isEnabled()) return;
     if (!Array.isArray(event?.messages) || event.messages.length <= PRUNE_KEEP_RECENT + 2) {
       return;
@@ -138,6 +154,9 @@ export default function (pi: any) {
       if (res.status === 0 && res.stdout) {
         const parsed = JSON.parse(res.stdout);
         if (parsed?.pruned && Array.isArray(parsed.messages)) {
+          const savedChars = Math.max(0, (parsed.chars_before ?? 0) - (parsed.chars_after ?? 0));
+          sessionTokensSaved += Math.round(savedChars / 4);
+          updateBadge(ctx);
           return { messages: parsed.messages };
         }
       }

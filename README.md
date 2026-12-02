@@ -74,7 +74,7 @@ OPENAI_BASE_URL=http://127.0.0.1:4789/v1 codex
 
 ### 4. Verify & Smoke-Test
 ```bash
-tokencrunch doctor                                  # confirm v1.0.0, local_onnx: installed, session_active: true
+tokencrunch doctor                                  # confirm v1.1.1, local_onnx: installed, session_active: true
 tokencrunch find src "sandbox" --local --top 2      # test offline BM25 + Ettin-17M search
 tokencrunch stats                                   # cumulative tokens, 200k windows, & estimated $ saved
 ```
@@ -136,7 +136,8 @@ Optional config (`~/.gemini/config/tokencrunch.json` or per-repo `.tokencrunch.j
   "compactAtTokens": 200000,
   "distillBypassSandbox": true,
   "cmdDistillMinBytes": 4096,
-  "readNarrowMinLines": 300,
+  "enableReadNarrow": false,
+  "readNarrowMinLines": 2000,
   "enableRepeatReadGuard": true,
   "repeatReadWindowSteps": 25,
   "enableLoopGuard": true,
@@ -159,6 +160,7 @@ Optional config (`~/.gemini/config/tokencrunch.json` or per-repo `.tokencrunch.j
 - [docs/local-scorer-and-retune.md](docs/local-scorer-and-retune.md) — Ettin-17M ONNX, 128B scorer, self-hosted open models (Laya / IVE / Qwen3), & `xray --retune`
 - [docs/proxy.md](docs/proxy.md) — Cache-aware local HTTP loopback proxy (`tokencrunch proxy`)
 - [docs/verbatim-anchors.md](docs/verbatim-anchors.md) — 200k monitor, `jev-anchors.md`, & retry-loop breaker
+- [docs/windows-wsl-multiagent.md](docs/windows-wsl-multiagent.md) — Native Windows 10/11, WSL2, Git Bash, `distill-only`, & 8–12 subagent setup
 - [docs/harnesses.md](docs/harnesses.md) — Antigravity, Claude Code, Codex, Pi, Oh-My-Pi, Orca & Grokbot
 
 ---

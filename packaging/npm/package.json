@@ -12,6 +12,7 @@
     "tokencrunch": "bin/tokencrunch.js"
   },
   "files": [
+    "README.md",
     "bin/",
     "scripts/"
   ],

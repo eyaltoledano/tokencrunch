@@ -5,11 +5,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/eyaltoledano/tokencrunch.git"
+    "url": "git+https://github.com/eyaltoledano/tokencrunch.git"
   },
   "homepage": "https://github.com/eyaltoledano/tokencrunch",
   "bin": {
-    "tokencrunch": "./bin/tokencrunch.js"
+    "tokencrunch": "bin/tokencrunch.js"
   },
   "files": [
     "bin/",

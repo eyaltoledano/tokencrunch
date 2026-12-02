@@ -537,14 +537,19 @@ pub fn normalize_path_key(p: &str) -> String {
     trimmed
 }
 
-/// Formats a path with forward slashes so Git Bash / POSIX `sh -c` executes it cleanly on Windows.
+/// Formats a path with forward slashes (and strips any Windows `\\?\` verbatim prefix)
+/// so Git Bash / `/usr/bin/bash` / PowerShell execute it cleanly without eating backslashes.
 pub fn format_path_for_posix_shell(p: &Path) -> String {
-    let s = p.display().to_string();
-    if cfg!(windows) {
-        s.replace('\\', "/")
-    } else {
-        s
-    }
+    normalize_windows_slashes(&p.display().to_string())
+}
+
+pub fn normalize_windows_slashes(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+        .unwrap_or(trimmed);
+    stripped.replace('\\', "/")
 }
 
 pub fn home_dir() -> Option<PathBuf> {

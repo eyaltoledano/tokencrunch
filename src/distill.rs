@@ -112,7 +112,7 @@ fn write_spill_guaranteed(raw: &[u8], preferred: Option<&Path>) -> Option<String
             let _ = fs::create_dir_all(parent);
         }
         if fs::write(path, raw).is_ok() {
-            return Some(path.display().to_string());
+            return Some(crate::config::format_path_for_posix_shell(path));
         }
     }
     // Fail-safe fallback spill in temp_dir so raw output is NEVER lost
@@ -123,7 +123,7 @@ fn write_spill_guaranteed(raw: &[u8], preferred: Option<&Path>) -> Option<String
         let _ = fs::create_dir_all(parent);
     }
     if fs::write(&fallback, raw).is_ok() {
-        Some(fallback.display().to_string())
+        Some(crate::config::format_path_for_posix_shell(&fallback))
     } else {
         None
     }
@@ -222,7 +222,7 @@ pub fn exec_and_distill_with_agent(
     let raw_text = String::from_utf8_lossy(&raw);
     let exe_hint = std::env::current_exe()
         .ok()
-        .map(|p| p.display().to_string());
+        .map(|p| crate::config::format_path_for_posix_shell(&p));
     let cfg = crate::config::Config::load(None);
     let distilled_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         distill_text_with_rules(

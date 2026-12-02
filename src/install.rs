@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::config::home_dir;
+use crate::config::{home_dir, normalize_windows_slashes};
 use crate::metrics::now_unix;
 
 const EMBEDDED_PI_EXTENSION: &str = include_str!("../pi-extension/tokencrunch.ts");
@@ -267,9 +267,21 @@ fn resolve_bin_cmd() -> String {
     if cmd_exists("tokencrunch") {
         "tokencrunch".to_string()
     } else if let Ok(p) = std::env::current_exe() {
-        p.display().to_string()
+        normalize_windows_slashes(&p.display().to_string())
     } else {
         "tokencrunch".to_string()
+    }
+}
+
+/// Formats a binary path for hook commands run via `/usr/bin/bash` (Git Bash on Windows)
+/// or PowerShell/POSIX sh: converts `\` to `/` so bash never strips backslashes, strips
+/// any `\\?\` prefix, and quotes paths containing whitespace or shell metacharacters.
+pub fn format_hook_bin_cmd(bin: &str) -> String {
+    let norm = normalize_windows_slashes(bin);
+    if norm.chars().any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '&' | ';')) {
+        format!("\"{norm}\"")
+    } else {
+        norm
     }
 }
 
@@ -394,12 +406,8 @@ pub fn install_claude_scoped(
         .as_object_mut()
         .ok_or_else(|| "hooks field is not an object".to_string())?;
 
-    let quoted_bin = if bin.contains(' ') {
-        format!("\"{bin}\"")
-    } else {
-        bin.to_string()
-    };
-    let hook_cmd = format!("{quoted_bin} claude-hook");
+    let hook_bin = format_hook_bin_cmd(bin);
+    let hook_cmd = format!("{hook_bin} claude-hook");
     upsert_hook_entry(hooks, "PreToolUse", "Bash|Read", &hook_cmd, 10);
     upsert_hook_entry(hooks, "PostToolUse", "Bash|Edit|Write|MultiEdit", &hook_cmd, 5);
 
@@ -468,7 +476,8 @@ pub fn install_codex(home: &Path, bin: &str) -> Result<String, String> {
         .as_object_mut()
         .ok_or_else(|| "codex hooks field is not an object".to_string())?;
 
-    let hook_cmd = format!("{bin} codex-hook");
+    let hook_bin = format_hook_bin_cmd(bin);
+    let hook_cmd = format!("{hook_bin} codex-hook");
     upsert_hook_entry(
         hooks,
         "PreToolUse",
@@ -496,8 +505,9 @@ pub fn install_codex(home: &Path, bin: &str) -> Result<String, String> {
         if !updated.is_empty() && !updated.ends_with('\n') {
             updated.push('\n');
         }
+        let toml_bin = normalize_windows_slashes(bin);
         updated.push_str(&format!(
-            "\n# Added by tokencrunch install\n[mcp_servers.tokencrunch]\ncommand = \"{bin}\"\nargs = [\"mcp\"]\n"
+            "\n# Added by tokencrunch install\n[mcp_servers.tokencrunch]\ncommand = \"{toml_bin}\"\nargs = [\"mcp\"]\n"
         ));
         write_file_atomic_with_backup(&cfg_path, &updated)?;
     }
@@ -607,8 +617,28 @@ mod tests {
 
         let proj = tmp.join("repo");
         fs::create_dir_all(&proj).unwrap();
-        install_claude_scoped(&tmp, &proj, ClaudeScope::Local, "tokencrunch").unwrap();
-        assert!(proj.join(".claude/settings.local.json").is_file());
+        install_claude_scoped(
+            &tmp,
+            &proj,
+            ClaudeScope::Local,
+            r"C:\Users\EYAL.DESKTOP-MJ2V5P0\tools\tokencrunch-1.1.0\bin\tokencrunch.exe",
+        )
+        .unwrap();
+        let local_settings_raw =
+            fs::read_to_string(proj.join(".claude/settings.local.json")).unwrap();
+        let local_v: Value = serde_json::from_str(&local_settings_raw).unwrap();
+        let cmd = local_v["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            cmd,
+            "C:/Users/EYAL.DESKTOP-MJ2V5P0/tools/tokencrunch-1.1.0/bin/tokencrunch.exe claude-hook",
+            "Windows hook command must use forward slashes so /usr/bin/bash never eats backslashes"
+        );
+        assert_eq!(
+            format_hook_bin_cmd(r"\\?\C:\Program Files\tokencrunch\tokencrunch.exe"),
+            "\"C:/Program Files/tokencrunch/tokencrunch.exe\""
+        );
         assert!(uninstall_claude_path(&proj.join(".claude/settings.local.json")).unwrap());
 
         let _ = fs::remove_dir_all(&tmp);

@@ -209,6 +209,7 @@ pub fn run_claude_hook() {
 }
 
 fn run_claude_hook_inner() {
+    let t0 = Instant::now();
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() || input.trim().is_empty() {
         println!("{{}}");
@@ -221,7 +222,7 @@ fn run_claude_hook_inner() {
     let cwd_path = (!payload.cwd.is_empty()).then(|| resolve_fs_path(&payload.cwd));
     let agent_id = payload.resolved_agent_id();
     let is_subagent = payload.resolved_is_subagent();
-    let config = Config::load_for_agent(cwd_path.as_deref(), agent_id.as_deref(), is_subagent);
+    let config = Config::load_for_hook(cwd_path.as_deref(), agent_id.as_deref(), is_subagent);
     if !config.is_active_for_session(Some(&payload.session_id)) {
         println!("{{}}");
         return;
@@ -232,6 +233,14 @@ fn run_claude_hook_inner() {
         "PostToolUse" => handle_claude_post_tool_use(&payload, &config),
         _ => json!({}),
     };
+    if std::env::var("TOKENCRUNCH_DEBUG_TIMING").as_deref() == Ok("1") {
+        eprintln!(
+            "[tokencrunch] claude-hook {}:{} completed in {:.2}ms",
+            payload.hook_event_name,
+            payload.tool_name,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     println!(
         "{}",
         serde_json::to_string(&out).unwrap_or_else(|_| "{}".to_string())
@@ -259,6 +268,50 @@ pub fn handle_claude_pre_tool_use(payload: &ClaudeHookInput, config: &Config) ->
 
             let inner_cmd = unwrap_wsl_command(cmd);
             let norm = normalize_command_for_loop(cmd);
+
+            // Fast zero-state-I/O path when guards are off (e.g. `distill-only` preset)
+            if !config.enable_loop_guard && !config.enable_repeat_read_guard {
+                if !config.enable_cmd_distill
+                    || should_skip_cmd_wrap(cmd)
+                    || should_skip_cmd_wrap(&inner_cmd)
+                    || config.extra_skip_commands.iter().any(|p| {
+                        !p.is_empty() && (cmd.contains(p.as_str()) || inner_cmd.contains(p.as_str()))
+                    })
+                    || started.elapsed() >= budget
+                {
+                    return json!({});
+                }
+                let Ok(exe) = std::env::current_exe() else {
+                    return json!({});
+                };
+                let spill_tag = agent_id.as_deref().unwrap_or("lead");
+                let spill = plugin_data_dir().join("cmd-logs").join(format!(
+                    "{}-{}-{}-{}.log",
+                    sanitize_id(&payload.session_id),
+                    sanitize_id(spill_tag),
+                    now_unix(),
+                    ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+                ));
+                let wrapped = build_wrapped_exec_cmd(
+                    &exe,
+                    &spill,
+                    config.cmd_distill_min_bytes,
+                    (!payload.session_id.is_empty()).then_some(payload.session_id.as_str()),
+                    agent_id.as_deref(),
+                    cmd,
+                );
+                let mut updated = payload.tool_input.clone();
+                if let Some(obj) = updated.as_object_mut() {
+                    obj.insert(cmd_key.to_string(), Value::String(wrapped));
+                }
+                return json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "allow",
+                        "updatedInput": updated
+                    }
+                });
+            }
 
             if !payload.session_id.is_empty() {
                 let mut st = load_state(&sf);
@@ -385,6 +438,10 @@ pub fn handle_claude_pre_tool_use(payload: &ClaudeHookInput, config: &Config) ->
             })
         }
         "Read" => {
+            // Fast zero-I/O exit when both read narrowing and repeat-read guard are disabled
+            if !config.enable_read_narrow && !config.enable_repeat_read_guard {
+                return json!({});
+            }
             let Some(path_str) = payload
                 .tool_input
                 .get("file_path")
@@ -528,7 +585,11 @@ pub fn handle_claude_pre_tool_use(payload: &ClaudeHookInput, config: &Config) ->
 }
 
 pub fn handle_claude_post_tool_use(payload: &ClaudeHookInput, config: &Config) -> Value {
-    if payload.session_id.is_empty() {
+    if payload.session_id.is_empty()
+        || (!config.enable_loop_guard
+            && !config.enable_repeat_read_guard
+            && !config.enable_read_narrow)
+    {
         return json!({});
     }
     let agent_id = payload.resolved_agent_id();

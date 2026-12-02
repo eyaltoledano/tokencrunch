@@ -42,8 +42,14 @@ jobs:
             target: x86_64-pc-windows-msvc
             asset: tokencrunch-windows-x64.exe
             bin: tokencrunch.exe
-            flags: ""
+            flags: "--no-default-features"
             zip: tokencrunch-windows-x64.zip
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: tokencrunch-windows-x64-onnx.exe
+            bin: tokencrunch.exe
+            flags: ""
+            zip: ""
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -62,9 +68,11 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target/${{ matrix.target }}/release/${{ matrix.bin }} dist/${{ matrix.asset }}
-          New-Item -ItemType Directory -Force -Path stage | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/${{ matrix.bin }} stage/tokencrunch.exe
-          Compress-Archive -Path stage/tokencrunch.exe -DestinationPath dist/${{ matrix.zip }} -Force
+          if ("${{ matrix.zip }}" -ne "") {
+            New-Item -ItemType Directory -Force -Path stage | Out-Null
+            Copy-Item target/${{ matrix.target }}/release/${{ matrix.bin }} stage/tokencrunch.exe
+            Compress-Archive -Path stage/tokencrunch.exe -DestinationPath dist/${{ matrix.zip }} -Force
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}

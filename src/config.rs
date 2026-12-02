@@ -142,6 +142,29 @@ impl Config {
     /// `C:\...` and WSL `/mnt/c/...` paths), applies preset (`distill-only`), then applies
     /// `subagent` / `agents[agent_id]` overrides, and finally environment overrides.
     pub fn load_for_agent(cwd: Option<&Path>, agent_id: Option<&str>, is_subagent: bool) -> Self {
+        Self::load_internal(cwd, agent_id, is_subagent, true)
+    }
+
+    /// Ultra-fast config loader for `PreToolUse` / `PostToolUse` hooks: skips walking parent
+    /// directories and home dotfiles for `TYPESAFE_API_KEY` unless read narrowing with a remote
+    /// timeout (>500ms) is explicitly enabled. Saves ~25 filesystem stats per hook call on Windows.
+    pub fn load_for_hook(cwd: Option<&Path>, agent_id: Option<&str>, is_subagent: bool) -> Self {
+        let mut cfg = Self::load_internal(cwd, agent_id, is_subagent, false);
+        if cfg.enable_read_narrow
+            && cfg.hook_timeout_ms > 500
+            && cfg.api_key.as_deref().map(str::is_empty).unwrap_or(true)
+        {
+            cfg.api_key = resolve_api_key(cwd);
+        }
+        cfg
+    }
+
+    fn load_internal(
+        cwd: Option<&Path>,
+        agent_id: Option<&str>,
+        is_subagent: bool,
+        resolve_key: bool,
+    ) -> Self {
         let mut cfg = Self::load_json_config().unwrap_or_default();
 
         let effective_subagent = is_subagent || detect_env_subagent();
@@ -301,7 +324,7 @@ impl Config {
             cfg.scorer_mode = v.to_ascii_lowercase();
         }
 
-        if cfg.api_key.as_deref().map(str::is_empty).unwrap_or(true) {
+        if resolve_key && cfg.api_key.as_deref().map(str::is_empty).unwrap_or(true) {
             cfg.api_key = resolve_api_key(cwd);
         }
 

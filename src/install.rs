@@ -112,13 +112,24 @@ impl TargetHarness {
 
 pub fn run_install(args: &[String]) -> Result<(), String> {
     let scope = ClaudeScope::parse_from_args(args)?;
+    let distill_only_flag = args.iter().any(|a| a == "--distill-only");
     let targets = TargetHarness::parse_list(args)?;
     let explicit = targets.len() < 6;
     let home = home_dir().ok_or_else(|| "HOME / USERPROFILE not set".to_string())?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| home.clone());
+    let cfg_check = crate::config::Config::load_for_hook(Some(&cwd), None, false);
+    let distill_only = distill_only_flag
+        || cfg_check
+            .preset
+            .as_deref()
+            .map(|p| matches!(p.to_ascii_lowercase().as_str(), "distill-only" | "distill_only" | "safe"))
+            .unwrap_or(false);
     let bin = resolve_bin_cmd();
 
-    println!("tokencrunch install (binary: {bin}, claude scope: {scope:?}):");
+    println!(
+        "tokencrunch install (binary: {bin}, claude scope: {scope:?}{}):",
+        if distill_only { ", mode: distill-only (PreToolUse:Bash only)" } else { "" }
+    );
     let mut installed_any = false;
 
     for t in targets {
@@ -139,7 +150,7 @@ pub fn run_install(args: &[String]) -> Result<(), String> {
                 if !explicit && !home.join(".claude").is_dir() && !cmd_exists("claude") {
                     continue;
                 }
-                match install_claude_scoped(&home, &cwd, scope, &bin) {
+                match install_claude_with_mode(&home, &cwd, scope, &bin, distill_only) {
                     Ok(msg) => {
                         println!("  [ok]   Claude Code: {msg}");
                         installed_any = true;
@@ -391,6 +402,16 @@ pub fn install_claude_scoped(
     scope: ClaudeScope,
     bin: &str,
 ) -> Result<String, String> {
+    install_claude_with_mode(home, cwd, scope, bin, false)
+}
+
+pub fn install_claude_with_mode(
+    home: &Path,
+    cwd: &Path,
+    scope: ClaudeScope,
+    bin: &str,
+    distill_only: bool,
+) -> Result<String, String> {
     let settings_path = scope.settings_path(home, cwd);
     let mut root: Value = fs::read_to_string(&settings_path)
         .ok()
@@ -408,8 +429,16 @@ pub fn install_claude_scoped(
 
     let hook_bin = format_hook_bin_cmd(bin);
     let hook_cmd = format!("{hook_bin} claude-hook");
-    upsert_hook_entry(hooks, "PreToolUse", "Bash|Read", &hook_cmd, 10);
-    upsert_hook_entry(hooks, "PostToolUse", "Bash|Edit|Write|MultiEdit", &hook_cmd, 5);
+    if distill_only {
+        // Distill-only mode: ONLY hook PreToolUse:Bash — zero process spawns on Read/Edit/Write/PostToolUse
+        upsert_hook_entry(hooks, "PreToolUse", "Bash", &hook_cmd, 10);
+        if let Some(arr) = hooks.get_mut("PostToolUse").and_then(|v| v.as_array_mut()) {
+            arr.retain(|item| !json_contains_tokencrunch(item));
+        }
+    } else {
+        upsert_hook_entry(hooks, "PreToolUse", "Bash|Read", &hook_cmd, 10);
+        upsert_hook_entry(hooks, "PostToolUse", "Bash|Edit|Write|MultiEdit", &hook_cmd, 5);
+    }
 
     let bak = write_file_atomic_with_backup(
         &settings_path,
@@ -640,6 +669,20 @@ mod tests {
             "\"C:/Program Files/tokencrunch/tokencrunch.exe\""
         );
         assert!(uninstall_claude_path(&proj.join(".claude/settings.local.json")).unwrap());
+
+        // Distill-only mode wires ONLY PreToolUse:Bash and removes any PostToolUse entry
+        install_claude_with_mode(
+            &tmp,
+            &proj,
+            ClaudeScope::Local,
+            r"C:\tools\tokencrunch.exe",
+            true,
+        )
+        .unwrap();
+        let d_raw = fs::read_to_string(proj.join(".claude/settings.local.json")).unwrap();
+        let d_val: Value = serde_json::from_str(&d_raw).unwrap();
+        assert_eq!(d_val["hooks"]["PreToolUse"][0]["matcher"], "Bash");
+        assert!(d_val["hooks"].get("PostToolUse").and_then(|v| v.as_array()).map(|a| a.is_empty()).unwrap_or(true));
 
         let _ = fs::remove_dir_all(&tmp);
     }

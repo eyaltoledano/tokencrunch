@@ -268,10 +268,17 @@ pub fn handle_claude_pre_tool_use(payload: &ClaudeHookInput, config: &Config) ->
 
             let inner_cmd = unwrap_wsl_command(cmd);
             let norm = normalize_command_for_loop(cmd);
+            // Background commands (dev servers, watchers) must stream: `exec` buffers until exit.
+            let is_background = payload
+                .tool_input
+                .get("run_in_background")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
             // Fast zero-state-I/O path when guards are off (e.g. `distill-only` preset)
             if !config.enable_loop_guard && !config.enable_repeat_read_guard {
                 if !config.enable_cmd_distill
+                    || is_background
                     || should_skip_cmd_wrap(cmd)
                     || should_skip_cmd_wrap(&inner_cmd)
                     || config.extra_skip_commands.iter().any(|p| {
@@ -351,6 +358,7 @@ pub fn handle_claude_pre_tool_use(payload: &ClaudeHookInput, config: &Config) ->
                 }
 
                 if !config.enable_cmd_distill
+                    || is_background
                     || should_skip_cmd_wrap(cmd)
                     || should_skip_cmd_wrap(&inner_cmd)
                     || config.extra_skip_commands.iter().any(|p| {
@@ -403,6 +411,7 @@ pub fn handle_claude_pre_tool_use(payload: &ClaudeHookInput, config: &Config) ->
 
             // Sessionless fallback wrapping
             if !config.enable_cmd_distill
+                || is_background
                 || should_skip_cmd_wrap(cmd)
                 || should_skip_cmd_wrap(&inner_cmd)
                 || started.elapsed() >= budget
@@ -2365,6 +2374,36 @@ mod tests {
 
         let _ = fs::remove_file(&sf);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_background_bash_is_not_wrapped() {
+        let sid = format!("bg-hook-{}", std::process::id());
+        let sf = state_path_for_agent(&sid, None);
+        let _ = fs::remove_file(&sf);
+        let make = |session_id: &str, background: bool| ClaudeHookInput {
+            hook_event_name: "PreToolUse".into(),
+            session_id: session_id.into(),
+            tool_name: "Bash".into(),
+            tool_input: json!({"command": "npm run dev", "run_in_background": background}),
+            ..Default::default()
+        };
+        let distill_only = Config {
+            enable_loop_guard: false,
+            enable_repeat_read_guard: false,
+            ..Default::default()
+        };
+        for cfg in [Config::default(), distill_only] {
+            for session_id in [sid.as_str(), ""] {
+                let fg = handle_claude_pre_tool_use(&make(session_id, false), &cfg);
+                assert!(fg["hookSpecificOutput"]["updatedInput"]["command"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("exec --spill")));
+                let bg = handle_claude_pre_tool_use(&make(session_id, true), &cfg);
+                assert_eq!(bg, json!({}), "background command must run unwrapped");
+            }
+        }
+        let _ = fs::remove_file(&sf);
     }
 
     #[test]
